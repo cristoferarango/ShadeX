@@ -1572,6 +1572,14 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Cap on kept-mip bytes one emergency budget trim may drop per call.
+/// Dumping tens of MiB in a single submission (session watch saw ~80 MiB
+/// of kept mips vanish then return in one minute) forces re-streams and
+/// multi-frame hitches; spreading relief across frames frees the card
+/// without one long stall. The hard `SHADEX_KEPT_MIPS_MB` ceiling still
+/// trims fully via [`Store::trim_to_limit`].
+const EMERGENCY_DROP_BYTES_A_TRIM: u64 = 24 << 20;
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1711,11 +1719,10 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
-        }
+        let free = heaps.saturating_sub(taken) + going;
+        emergency_budget_trim(free, asked, EMERGENCY_DROP_BYTES_A_TRIM, || {
+            self.drop_oldest(frame)
+        });
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1769,9 +1776,45 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+/// Drops kept mips until `free >= asked` or `cap` bytes have been dropped.
+/// Returns how many bytes were dropped.
+fn emergency_budget_trim(
+    mut free: u64,
+    asked: u64,
+    cap: u64,
+    mut drop_one: impl FnMut() -> Option<u64>,
+) -> u64 {
+    let mut dropped = 0u64;
+    while free < asked && dropped < cap {
+        let Some(bytes) = drop_one() else {
+            break;
+        };
+        free = free.saturating_add(bytes);
+        dropped = dropped.saturating_add(bytes);
+    }
+    dropped
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{EMERGENCY_DROP_BYTES_A_TRIM, emergency_budget_trim, kept_limit, parse_kept_cap};
+
+    #[test]
+    fn emergency_budget_trim_stops_at_the_per_call_cap() {
+        let mut left = vec![8 << 20, 8 << 20, 8 << 20, 8 << 20, 8 << 20]; // 5×8 MiB
+        let dropped = emergency_budget_trim(0, 64 << 20, EMERGENCY_DROP_BYTES_A_TRIM, || left.pop());
+        // Cap is 24 MiB → three 8 MiB drops, two left for later frames.
+        assert_eq!(dropped, 24 << 20);
+        assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn emergency_budget_trim_stops_once_free_covers_asked() {
+        let mut left = vec![16 << 20, 16 << 20];
+        let dropped = emergency_budget_trim(8 << 20, 16 << 20, EMERGENCY_DROP_BYTES_A_TRIM, || left.pop());
+        assert_eq!(dropped, 16 << 20);
+        assert_eq!(left.len(), 1);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {

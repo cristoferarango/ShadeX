@@ -1402,16 +1402,25 @@ struct Presenting {
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// Whether GPU-work-midpoint pacing is enabled for 2x FG
 /// (`SHADEX_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
-/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
-/// single graphics queue, and off on native Windows).
+/// unset defaults to **on** — on Wine/Proton (single-queue drivers) and on
+/// native Windows when GPU-bound, so real and generated presents stay evenly
+/// spaced instead of pairing (helps hold a stable ~60 display from a 30 base).
 fn midframe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("SHADEX_FG_MIDFRAME").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::host::on_wine(),
+    *ON.get_or_init(|| {
+        let on = match std::env::var("SHADEX_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            // Default on: Wine needed it for RADV queueCount=1; Windows needs it
+            // when the card sits at ~100% busy so FG 2x does not judder under 60.
+            _ => true,
+        };
+        if on {
+            tracing::info!("frame generation: midframe pacing on (SHADEX_FG_MIDFRAME, default on)");
+        }
+        on
     })
 }
 

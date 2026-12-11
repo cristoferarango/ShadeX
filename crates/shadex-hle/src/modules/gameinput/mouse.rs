@@ -2205,10 +2205,29 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(shadex_core::pad::PadControl, Vec<u8>)>
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
         (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
         (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
-        (C::LeftStickUp, cfg.move_up.clone()),
-        (C::LeftStickDown, cfg.move_down.clone()),
-        (C::LeftStickLeft, cfg.move_left.clone()),
-        (C::LeftStickRight, cfg.move_right.clone()),
+        // Left-stick QTEs with `left_stick_drag` (default MOUSE4): prompts show
+        // mouse-move icons like unbound right stick, not WASD keycaps. WASD still
+        // moves the character; only the prompt art changes.
+        (C::LeftStickUp, if cfg.left_drag_vks.is_empty() {
+            cfg.move_up.clone()
+        } else {
+            Vec::new()
+        }),
+        (C::LeftStickDown, if cfg.left_drag_vks.is_empty() {
+            cfg.move_down.clone()
+        } else {
+            Vec::new()
+        }),
+        (C::LeftStickLeft, if cfg.left_drag_vks.is_empty() {
+            cfg.move_left.clone()
+        } else {
+            Vec::new()
+        }),
+        (C::LeftStickRight, if cfg.left_drag_vks.is_empty() {
+            cfg.move_right.clone()
+        } else {
+            Vec::new()
+        }),
         (C::RightStickUp, cfg.right_stick_up.clone()),
         (C::RightStickDown, cfg.right_stick_down.clone()),
         (C::RightStickLeft, cfg.right_stick_left.clone()),
@@ -4826,6 +4845,20 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
         assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
         assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
+    }
+
+    #[test]
+    fn left_stick_drag_hides_wasd_on_left_stick_prompt_keys() {
+        use shadex_core::pad::PadControl as C;
+        let mut cfg = default_bindings();
+        cfg.left_drag_vks = vec![0x05]; // MOUSE4
+        let bound = bound_keys_of(&cfg);
+        assert!(keys_of(&bound, C::LeftStickUp).is_empty());
+        assert!(keys_of(&bound, C::LeftStickDown).is_empty());
+        assert!(keys_of(&bound, C::LeftStickLeft).is_empty());
+        assert!(keys_of(&bound, C::LeftStickRight).is_empty());
+        // Movement binds themselves stay for gameplay.
+        assert_eq!(cfg.move_up, vec![b'W']);
     }
 
     #[test]

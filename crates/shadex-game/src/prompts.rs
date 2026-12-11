@@ -249,7 +249,8 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. Right Stick directions explicitly left empty
+/// when keys were given already. Stick directions explicitly left empty
+/// (right stick unbound, or left stick when `left_stick_drag` is bound)
 /// render as directional mouse-movement vector icons; any other control that
 /// none of its keys can name keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
@@ -490,9 +491,10 @@ fn mouse_button_for(
     control_key(bound, control).and_then(mouse_icons::MouseButton::from_virtual_key)
 }
 
-/// When KB/M bindings explicitly leave directional Right Stick entries empty
-/// (e.g. `right_stick_up..right = none`), returns the matching directional
-/// vector mouse-movement icon so no gamepad `(R)` glyph leaks through.
+/// When KB/M bindings explicitly leave directional stick entries empty
+/// (e.g. `right_stick_up..right = none`, or left-stick dirs emptied because
+/// `left_stick_drag` is bound), returns the matching directional vector
+/// mouse-movement icon so no gamepad stick glyph or WASD keycaps leak through.
 fn mouse_move_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
@@ -511,17 +513,27 @@ fn mouse_move_for(
         return None;
     }
     Some(match controls {
-        [C::RightStickUp] => MouseMove::Up,
-        [C::RightStickDown] => MouseMove::Down,
-        [C::RightStickLeft] => MouseMove::Left,
-        [C::RightStickRight] => MouseMove::Right,
-        [C::RightStickUp, C::RightStickDown] => MouseMove::Vertical,
-        [C::RightStickLeft, C::RightStickRight] => MouseMove::Horizontal,
+        [C::RightStickUp] | [C::LeftStickUp] => MouseMove::Up,
+        [C::RightStickDown] | [C::LeftStickDown] => MouseMove::Down,
+        [C::RightStickLeft] | [C::LeftStickLeft] => MouseMove::Left,
+        [C::RightStickRight] | [C::LeftStickRight] => MouseMove::Right,
+        [C::RightStickUp, C::RightStickDown] | [C::LeftStickUp, C::LeftStickDown] => {
+            MouseMove::Vertical
+        }
+        [C::RightStickLeft, C::RightStickRight] | [C::LeftStickLeft, C::LeftStickRight] => {
+            MouseMove::Horizontal
+        }
         [
             C::RightStickUp,
             C::RightStickLeft,
             C::RightStickDown,
             C::RightStickRight,
+        ]
+        | [
+            C::LeftStickUp,
+            C::LeftStickLeft,
+            C::LeftStickDown,
+            C::LeftStickRight,
         ] => MouseMove::All,
         _ => return None,
     })
