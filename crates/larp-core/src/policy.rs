@@ -1,6 +1,6 @@
 //! Rule #1, enforced at runtime: game-derived data never lands in the repo.
 //!
-//! Everything larp produces from the user's files (converted assets,
+//! Everything ShadeX produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"
 //! as the files themselves. Every tool that writes such output must call
 //! [`ensure_outside_repo`] on the destination first.
@@ -8,12 +8,15 @@
 use std::path::{Component, Path, PathBuf};
 
 /// Marker file at the root of the source tree.
-pub const ROOT_MARKER: &str = ".larp-root";
+pub const ROOT_MARKER: &str = ".shadex-root";
+
+/// Legacy marker still recognized so older checkouts keep working.
+pub const ROOT_MARKER_LEGACY: &str = ".larp-root";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the larp source tree \
+        "refusing to use {path} for game-derived data: it is inside the ShadeX source tree \
          ({root}). Keep game files, caches and outputs outside the repository"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
@@ -45,7 +48,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if ancestor.join(ROOT_MARKER).is_file() || ancestor.join(ROOT_MARKER_LEGACY).is_file() {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
