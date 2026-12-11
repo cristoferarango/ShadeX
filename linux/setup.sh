@@ -6,8 +6,8 @@ SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/common.sh"
 
-REPO_ROOT="$(larp_repo_root)"
-larp_load_config "$REPO_ROOT"
+REPO_ROOT="$(shadex_repo_root)"
+shadex_load_config "$REPO_ROOT"
 
 CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
@@ -20,7 +20,7 @@ usage() {
 Usage: linux/setup.sh [options]
 
 Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+and optional NVIDIA DLSS symlinks outside the shadex repository.
 
 Options:
   --check              Check current Linux setup status without modifying anything
@@ -71,14 +71,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-GPU_VENDOR="$(larp_detect_gpu)"
-PROTON_DIR="$(larp_find_proton || true)"
+GPU_VENDOR="$(shadex_detect_gpu)"
+PROTON_DIR="$(shadex_find_proton || true)"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  printf 'larp Linux setup check\n'
+  printf 'shadex Linux setup check\n'
   printf '  repo:        %s\n' "$REPO_ROOT"
-  printf '  data dir:    %s\n' "$LARP_LINUX_DATA"
-  printf '  cache dir:   %s\n' "$LARP_LINUX_CACHE"
+  printf '  data dir:    %s\n' "$SHADEX_LINUX_DATA"
+  printf '  cache dir:   %s\n' "$SHADEX_LINUX_CACHE"
   printf '  wineprefix:  %s\n' "$WINEPREFIX"
   printf '  gpu:         %s\n' "$GPU_VENDOR"
   printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
@@ -89,19 +89,19 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   else
     printf '  prefix init: no\n'
   fi
-  if larp_has_old_d3dcompiler; then
+  if shadex_has_old_d3dcompiler; then
     printf '  d3dcompiler: outdated 2013 version (run setup to upgrade)\n'
-  elif larp_has_native_d3dcompiler; then
+  elif shadex_has_native_d3dcompiler; then
     printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
   else
     printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ -e "$LARP_LINUX_DLSS_DIR/$dll" ]]; then
-        printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"
+      if [[ -e "$SHADEX_LINUX_DLSS_DIR/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$SHADEX_LINUX_DLSS_DIR/$dll"
       else
-        printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
+        printf '  %s: missing in %s\n' "$dll" "$SHADEX_LINUX_DLSS_DIR"
       fi
     done
   fi
@@ -117,7 +117,7 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]] && ! command -v winetricks >/dev/null 2>&1; t
 fi
 
 if [[ "${#missing_tools[@]}" -gt 0 ]]; then
-  larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
+  shadex_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: missing required runtime tool(s): %s\n' "${missing_tools[*]}" >&2
   if [[ -f "$REPO_ROOT/flake.nix" ]]; then
     printf 'Install them with your package manager or run: nix develop "%s"\n' "$REPO_ROOT" >&2
@@ -134,17 +134,17 @@ if [[ -z "$PROTON_DIR" ]]; then
 fi
 
 mkdir -p \
-  "$LARP_LINUX_DATA/data" \
-  "$LARP_LINUX_DLSS_DIR" \
-  "$LARP_LINUX_FSR_DIR" \
+  "$SHADEX_LINUX_DATA/data" \
+  "$SHADEX_LINUX_DLSS_DIR" \
+  "$SHADEX_LINUX_FSR_DIR" \
   "$WINEPREFIX" \
-  "$LARP_LINUX_CACHE/gl-shader-cache" \
-  "$LARP_LINUX_CACHE/dstorage" \
-  "$LARP_LINUX_CACHE/images" \
-  "$LARP_LINUX_CACHE/pipelines" \
-  "$LARP_LINUX_CACHE/shaders"
+  "$SHADEX_LINUX_CACHE/gl-shader-cache" \
+  "$SHADEX_LINUX_CACHE/dstorage" \
+  "$SHADEX_LINUX_CACHE/images" \
+  "$SHADEX_LINUX_CACHE/pipelines" \
+  "$SHADEX_LINUX_CACHE/shaders"
 
-PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX")"
+PV_RW="$(shadex_collect_pv_paths "$REPO_ROOT" "$SHADEX_LINUX_DATA" "$SHADEX_LINUX_CACHE" "$WINEPREFIX")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
@@ -158,13 +158,13 @@ if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
 fi
 
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
-  if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
+  if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! shadex_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
     WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi
-  if larp_has_old_d3dcompiler; then
+  if shadex_has_old_d3dcompiler; then
     (
       set -e
       for tool in curl cabextract sha256sum; do
@@ -179,7 +179,7 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       curl -fsSL 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/61d57a7a82309cd161a854a6f4619e52.cab' -o "$tmp/compiler.cab"
       cabextract -q -L -F fil3585cb2ea5db13cc0838f8d06b5c9679 -d "$tmp" "$tmp/compiler.cab"
       printf '%s  %s\n' '3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914' "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" | sha256sum -c -
-      dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
+      dll="$(shadex_wine_system32_dir)/d3dcompiler_47.dll"
       cp -n "$dll" "$dll.old-2013"
       cp "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
     )
@@ -187,38 +187,38 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
 fi
 
 if [[ "$GPU_VENDOR" == "nvidia" ]]; then
-  nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
+  nv_wine_dir="$(shadex_find_nvidia_wine_dir || true)"
   if [[ -n "$nv_wine_dir" ]]; then
     for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ ! -e "$LARP_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
-        ln -s "$nv_wine_dir/$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-        printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
+      if [[ ! -e "$SHADEX_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
+        ln -s "$nv_wine_dir/$dll" "$SHADEX_LINUX_DLSS_DIR/$dll"
+        printf 'Linked %s -> %s\n' "$SHADEX_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
       fi
     done
   fi
 
-  dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
+  dlss_src="${DLSS_SOURCE_ARG:-${SHADEX_DLSS_SOURCE_DIR:-}}"
   if [[ -n "$dlss_src" ]]; then
     if [[ -f "$dlss_src/nvngx_dlss.dll" ]]; then
-      ln -sf "$(larp_abspath "$dlss_src/nvngx_dlss.dll")" "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
+      ln -sf "$(shadex_abspath "$dlss_src/nvngx_dlss.dll")" "$SHADEX_LINUX_DLSS_DIR/nvngx_dlss.dll"
       printf 'Linked user-supplied nvngx_dlss.dll from %s\n' "$dlss_src"
     else
-      printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
+      printf 'warning: --dlss-dir / SHADEX_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
     fi
   fi
 
-  if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
+  if [[ ! -e "$SHADEX_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
     cat <<EOF
-note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
-NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
-Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
+note: nvngx_dlss.dll was not found in $SHADEX_LINUX_DLSS_DIR.
+NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or shadex).
+Copy or symlink nvngx_dlss.dll into $SHADEX_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
 EOF
   fi
 fi
 
 # AMD: FSR 4 needs AMD's signed FidelityFX DLLs (SDK v2.4.0, MIT-licensed SDK,
 # DLLs fetched from GPUOpen's repository, never committed). linux/run.sh points
-# LARP_FSR_PATH at this folder when the loader is there.
+# SHADEX_FSR_PATH at this folder when the loader is there.
 FSR_BASE='https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin'
 FSR_DLLS=(
   'amd_fidelityfx_loader_dx12.dll e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb'
@@ -227,14 +227,14 @@ FSR_DLLS=(
 )
 if [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 \
       && -f "$REPO_ROOT/bin/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
-  # A release package ships them in bin/fsr, which larp.exe loads by itself.
+  # A release package ships them in bin/fsr, which shadex.exe loads by itself.
   printf 'FidelityFX DLLs (FSR 4): in the package (bin/fsr), nothing to fetch.\n'
 elif [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
   fsr_ok=1
   for entry in "${FSR_DLLS[@]}"; do
     name="${entry%% *}"
     sum="${entry##* }"
-    dest="$LARP_LINUX_FSR_DIR/$name"
+    dest="$SHADEX_LINUX_FSR_DIR/$name"
     if printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status 2>/dev/null; then
       continue
     fi
@@ -250,7 +250,7 @@ elif [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
     mv "$dest.part" "$dest"
   done
   if [[ "$fsr_ok" -eq 1 ]]; then
-    printf 'FidelityFX DLLs (FSR 4) ready in %s.\n' "$LARP_LINUX_FSR_DIR"
+    printf 'FidelityFX DLLs (FSR 4) ready in %s.\n' "$SHADEX_LINUX_FSR_DIR"
   fi
 fi
 

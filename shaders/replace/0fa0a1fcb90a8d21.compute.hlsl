@@ -94,7 +94,7 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48, console +0xC0: site 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
-// The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range):
+// The layer's copies of its bottom levels' triangle positions (crates/shadex-gpu/src/rt.rs, Range):
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
 // triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
 // in the bottom level's space. Read only.
@@ -120,7 +120,7 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-#ifdef LARP_RT_COUNTS
+#ifdef SHADEX_RT_COUNTS
 RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_COUNTS_AT 34000u
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.

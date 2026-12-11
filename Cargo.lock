@@ -206,149 +206,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "larp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "iced-x86",
- "larp-core",
- "larp-game",
- "larp-gpu",
- "larp-hle",
- "larp-loader",
- "larp-pe",
- "larp-shader",
- "larp-tracy",
- "memchr",
- "mimalloc",
- "tracing",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
-name = "larp-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "larp-formats"
-version = "0.1.0"
-
-[[package]]
-name = "larp-game"
-version = "0.1.0"
-dependencies = [
- "larp-core",
- "larp-formats",
- "larp-loader",
- "memchr",
- "thiserror",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "larp-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "larp-core",
- "larp-formats",
- "larp-pipeline",
- "larp-shader",
- "larp-tracy",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "larp-hle"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "larp-core",
- "larp-formats",
- "larp-game",
- "larp-gpu",
- "larp-loader",
- "larp-pe",
- "larp-tracy",
- "opus-pure",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "larp-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "larp-core",
- "larp-pe",
- "larp-tracy",
- "thiserror",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "larp-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "larp-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "larp-core",
- "larp-tracy",
- "tracing",
-]
-
-[[package]]
-name = "larp-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "larp-tracy",
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "larp-tracy"
-version = "0.1.0"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,6 +366,149 @@ name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
+name = "shadex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "iced-x86",
+ "memchr",
+ "mimalloc",
+ "shadex-core",
+ "shadex-game",
+ "shadex-gpu",
+ "shadex-hle",
+ "shadex-loader",
+ "shadex-pe",
+ "shadex-shader",
+ "shadex-tracy",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+]
+
+[[package]]
+name = "shadex-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "shadex-formats"
+version = "0.1.0"
+
+[[package]]
+name = "shadex-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "shadex-core",
+ "shadex-formats",
+ "shadex-loader",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "shadex-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "shadex-core",
+ "shadex-formats",
+ "shadex-pipeline",
+ "shadex-shader",
+ "shadex-tracy",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "shadex-hle"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "opus-pure",
+ "shadex-core",
+ "shadex-formats",
+ "shadex-game",
+ "shadex-gpu",
+ "shadex-loader",
+ "shadex-pe",
+ "shadex-tracy",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "shadex-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "shadex-core",
+ "shadex-pe",
+ "shadex-tracy",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "shadex-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "shadex-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "shadex-core",
+ "shadex-tracy",
+ "tracing",
+]
+
+[[package]]
+name = "shadex-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "shadex-tracy",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "shadex-tracy"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
 
 [[package]]
 name = "sharded-slab"

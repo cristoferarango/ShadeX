@@ -4,7 +4,7 @@ A one-file D3D12 capability probe, for unsupported-GPU reports.
 
 `play.log` can say *that* pipelines were refused. It cannot say whether the adapter lacks a
 capability, or whether the runtime failed to expose one it has. This prints the feature fields
-`crates/larp-gpu/src/host.rs` gates on, once against the inbox `d3d12.dll` and once through the
+`crates/shadex-gpu/src/host.rs` gates on, once against the inbox `d3d12.dll` and once through the
 Agility runtime that ships in `bin\D3D12\`.
 
 ## Build

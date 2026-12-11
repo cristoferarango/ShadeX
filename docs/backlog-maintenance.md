@@ -1,6 +1,6 @@
-﻿# Maintaining the backlog issues (`#2714`, `#2704` and the PR catalog)
+﻿﻿# Maintaining the backlog issues (`#2714`, `#2704` and the PR catalog)
 
-There are three backlog issues on ShadeX/larp:
+There are three backlog issues on ShadeX/shadex:
 
 - **Issue 2714, "Backlog: open issues grouped into fixes (start here)".** It lists every open issue exactly once. Each issue is in a cluster under Fix next (with what to fix and where), under In flight (it has an open PR), under Waiting on reporter, or under Not bugs.
 - **Issue 2704, "Backlog: review the rebased PRs, then rebase the stale ones".** Section 1 lists the rebased `Supersedes` PRs, which need review first. Section 2 lists stale PRs that need a rebase, a redesign, or nothing because they're already on `main`.
@@ -52,7 +52,7 @@ Before posting, check every number you name with `gh issue view` / `gh pr view`.
 
 ### Backlog update (maintainers, members and their agents)
 
-Post one comment per working session with all your changes. Re-read the live description first (`gh issue view <n> -R ShadeX/larp --json body`) so you don't propose something that's already there.
+Post one comment per working session with all your changes. Re-read the live description first (`gh issue view <n> -R ShadeX/shadex --json body`) so you don't propose something that's already there.
 
 ```
 Backlog update (<your GitHub login>, <date>)
@@ -103,7 +103,7 @@ Merge into the row's **main issue**: the open issue that other reports for that 
 
 ### How to close
 
-- **Duplicate:** reply on the issue you close: "Merging this into #<target>, which tracks the same problem. Please post any new details there, with the fields listed in AGENTS.md section 2 (version/commit, cache state, GPU and driver, OS, profile, `zip-logs`)." Then run `gh issue close N -R ShadeX/larp --duplicate-of <target>`. If your gh is older and has no `--duplicate-of`, run `gh api -X PATCH repos/ShadeX/larp/issues/N -f state=closed -f state_reason=duplicate` instead and name the target in your reply.
+- **Duplicate:** reply on the issue you close: "Merging this into #<target>, which tracks the same problem. Please post any new details there, with the fields listed in AGENTS.md section 2 (version/commit, cache state, GPU and driver, OS, profile, `zip-logs`)." Then run `gh issue close N -R ShadeX/shadex --duplicate-of <target>`. If your gh is older and has no `--duplicate-of`, run `gh api -X PATCH repos/ShadeX/shadex/issues/N -f state=closed -f state_reason=duplicate` instead and name the target in your reply.
 - **Fixed:** only when a merged fix is in a release (`git tag --contains <sha>`), or the reporter says it is resolved. Reply "Closing as fixed by <sha or PR>, in <release>. If it still happens on <release> or later, please open a new issue with the fields in AGENTS.md section 2." Then close it as completed.
 - **Answered or not a bug:** the answer is in the thread, or a doc shows it works as intended. Cite it in your reply, then close it.
 
@@ -112,7 +112,7 @@ Don't close an issue that has a linked open PR or that a maintainer asked to kee
 The maintainers aim to keep open issues below 250. That's a target for them, not a reason to merge reports that don't match. You can check the count with:
 
 ```
-gh api "search/issues?q=repo:ShadeX/larp+is:issue+is:open&per_page=1" --jq .total_count
+gh api "search/issues?q=repo:ShadeX/shadex+is:issue+is:open&per_page=1" --jq .total_count
 ```
 
 ## Posting rules for the backlog issues and closing replies

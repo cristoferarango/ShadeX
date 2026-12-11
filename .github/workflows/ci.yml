@@ -210,18 +210,18 @@ jobs:
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-shader --features diagnostics
+        run: cargo test -p shadex-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo build --release -p larp
+        run: cargo build --release -p shadex
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: target/release/larp.exe
+          name: shadex-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/shadex.exe
           retention-days: 7
           if-no-files-found: error
 
@@ -251,7 +251,7 @@ jobs:
       # WineHQ's development build for the runner's Ubuntu (26.04, resolute):
       # its d3dcompiler uses vkd3d 2.2, as players' GE-Proton 11 does. Ubuntu's
       # wine 10.0 (vkd3d 1.14) and WineHQ stable 11.0 (vkd3d 1.18) cannot
-      # compile some of larp-gpu's HLSL. A new runner image needs the matching
+      # compile some of shadex-gpu's HLSL. A new runner image needs the matching
       # build: https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/
       WINE_DEB: wine-devel_11.23~resolute-1_amd64.deb
       WINE_DEB_SHA256: 96b0d8eee0d3028bbf919d6a6495b8596af3c67ba68a56f2a35e06ad203d8784
@@ -332,7 +332,7 @@ jobs:
           rm cargo-xwin.tar.gz
           cargo xwin --version
 
-      # apps/larp's build script compiles the replacement shaders with dxc.
+      # apps/shadex's build script compiles the replacement shaders with dxc.
       - name: Install dxc
         if: steps.filter.outputs.code_changed == 'true'
         run: |
@@ -423,9 +423,9 @@ jobs:
           WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
           WINE_D3D_CONFIG: renderer=no3d
           # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
-          # below gives it to larp-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
+          # below gives it to shadex-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
           # it at feature level 11_1, and FP32 denormal controls, so at shader
-          # model 6.0; larp-shader's device tests need 12_0 and 6.6. These make
+          # model 6.0; shadex-shader's device tests need 12_0 and 6.6. These make
           # vkd3d-proton report them anyway: a test that depends on FP32
           # denormals or tiled-resource behaviour may differ from hardware
           # here (the Windows job runs the same tests on WARP).
@@ -442,14 +442,14 @@ jobs:
           ran=0
           table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
           bad=()
-          # lavapipe is the D3D12 device for larp-shader's binaries alone: their
+          # lavapipe is the D3D12 device for shadex-shader's binaries alone: their
           # GPU tests make their own SM 6.6 device and need one. Every other
           # binary runs with no Vulkan driver, as on a machine without a
-          # supported GPU: larp's host device refuses lavapipe (it lacks
+          # supported GPU: shadex's host device refuses lavapipe (it lacks
           # VK_KHR_fragment_shader_barycentric, so vkd3d-proton reports no
           # SV_Barycentrics and turns its mesh shaders off as well), and in a
           # test binary that refusal panics.
-          # Skipped on lavapipe: larp-shader tests whose "hardware" checks
+          # Skipped on lavapipe: shadex-shader tests whose "hardware" checks
           # expect a real GPU's results. Under this Wine's DXGI every device
           # looks the same, so lavapipe passes for the hardware adapter:
           shader_skips=(
@@ -465,7 +465,7 @@ jobs:
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
             echo "::group::$name"
-            if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
+            if [[ "$manifest" == */crates/shadex-shader/Cargo.toml ]]; then
               device=()
               args=(--exact)
               for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done

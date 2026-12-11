@@ -1,4 +1,4 @@
-// D3D12 capability probe for larp: prints every feature field the layer gates on.
+// D3D12 capability probe for shadex: prints every feature field the layer gates on.
 //
 // Purpose: an unsupported-GPU report usually says "the title does not draw". This says which
 // D3D12 capabilities the adapter actually lacks, and which of them the *runtime* fails to expose
@@ -6,7 +6,7 @@
 // cannot separate. The same card answers SM 6.5 and "OPTIONS12 query failed" against the inbox
 // runtime, and SM 6.8 with enhanced barriers once the Agility package is beside the exe.
 //
-// The adapter is chosen the way `create_host_device()` in `crates/larp-gpu/src/host.rs` chooses it:
+// The adapter is chosen the way `create_host_device()` in `crates/shadex-gpu/src/host.rs` chooses it:
 // `IDXGIFactory6::EnumAdapterByGpuPreference(..., DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)`, software
 // adapters skipped, first candidate that creates a device with enhanced barriers. Adapter 0 is not
 // that adapter on a hybrid machine, and reporting the iGPU while the title runs on the dGPU would

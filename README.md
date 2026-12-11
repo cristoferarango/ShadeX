@@ -29,12 +29,12 @@ Requirements: Windows x64, Rust (see `rust-toolchain.toml`), MSVC Build Tools, W
 
 ```powershell
 # From the ShadeX repo root, with vcvars64 loaded:
-cargo build -p larp --release
+cargo build -p shadex --release
 ```
 
 Install into your play package (example):
 
-- Copy `target\release\larp.exe` → `...\bin\larp.exe`
+- Copy `target\release\shadex.exe` → `...\bin\shadex.exe`
 - Copy `target\shader-replace\` → `...\bin\shader-replace\`
 
 Do **not** copy over `data\` (saves) or wipe `cache\` unless you intend a cold shader rebuild.
@@ -47,7 +47,7 @@ Do **not** copy over `data\` (saves) or wipe `cache\` unless you intend a cold s
 - Held back until validated: `shaders/quarantine/`.
 - Known-bad foliage meshes: `shaders/disabled/` (never ship active).
 
-Emergency image reference: set `LARP_SHADER_REPLACE=0` for one run.
+Emergency image reference: set `SHADEX_SHADER_REPLACE=0` for one run.
 
 ---
 

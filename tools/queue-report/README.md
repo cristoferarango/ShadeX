@@ -1,6 +1,6 @@
 # When recording and submission happen
 
-Enable LARP_CARD_TIMES=1 and pass the log and a UTC interval to Python 3.9+.
+Enable SHADEX_CARD_TIMES=1 and pass the log and a UTC interval to Python 3.9+.
 The start is inclusive and the end is exclusive. A bound with `Z` or an offset
 (`2026-01-01T09:00:00-03:00`), as frame-report takes, is moved to UTC. Such a
 bound may also carry the seven fractional digits PowerShell writes with

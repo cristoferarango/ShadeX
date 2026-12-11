@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests larp_reexec_in_nix (linux/common.sh) against a stand-in `nix` that
+# Tests shadex_reexec_in_nix (linux/common.sh) against a stand-in `nix` that
 # records the flake it is handed. Needs neither Nix nor the network.
 #
 #   ./linux/tests/reexec-in-nix.sh
@@ -75,22 +75,22 @@ EOF
 # The script that asks to be re-run: it records what it was started with.
 cat > "$WORK/bin/script.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$#" "$@" "${LARP_IN_NIX_SHELL:-unset}" > "$NIX_LOG/script-args"
+printf '%s\n' "$#" "$@" "${SHADEX_IN_NIX_SHELL:-unset}" > "$NIX_LOG/script-args"
 EOF
 chmod +x "$WORK/bin/nix" "$WORK/bin/cp" "$WORK/bin/sha256sum" "$WORK/bin/script.sh"
 
 # Takes everything the scripts read out of the environment and points HOME
 # into $WORK. For use in a subshell.
 scrub_env() {
-  unset LARP_NO_NIX_AUTO LARP_IN_NIX_SHELL LARP_LINUX_CACHE LARP_LINUX_DATA
-  unset LARP_HOME LARP_LINUX_CONFIG XDG_CONFIG_HOME XDG_DATA_HOME WINEPREFIX
+  unset SHADEX_NO_NIX_AUTO SHADEX_IN_NIX_SHELL SHADEX_LINUX_CACHE SHADEX_LINUX_DATA
+  unset SHADEX_HOME SHADEX_LINUX_CONFIG XDG_CONFIG_HOME XDG_DATA_HOME WINEPREFIX
   export HOME="$WORK/home" XDG_CACHE_HOME="$WORK/cache"
 }
 
-# Runs larp_reexec_in_nix for the tree $1, with the log directory $WORK/$2 and
+# Runs shadex_reexec_in_nix for the tree $1, with the log directory $WORK/$2 and
 # the environment assignments that follow (NAME=value), and prints
 # "returned <status>" if the function comes back instead of exec'ing. Its
-# stderr goes to <log>/stderr. NO_FLAKE_FILES=1 empties LARP_NIX_FLAKE_FILES.
+# stderr goes to <log>/stderr. NO_FLAKE_FILES=1 empties SHADEX_NIX_FLAKE_FILES.
 reexec() {
   local tree="$1" log="$WORK/$2" assignment
   shift 2
@@ -107,21 +107,21 @@ reexec() {
     source "$COMMON_SH"
     if [[ -n "${NO_FLAKE_FILES:-}" ]]; then
       # shellcheck disable=SC2034
-      LARP_NIX_FLAKE_FILES=()
+      SHADEX_NIX_FLAKE_FILES=()
     fi
-    larp_reexec_in_nix "$tree" "$WORK/bin/script.sh" "first arg" second
+    shadex_reexec_in_nix "$tree" "$WORK/bin/script.sh" "first arg" second
     printf 'returned %s\n' "$?"
   ) < /dev/null
 }
 
-# The prefix larp_load_config settles on for the checkout, with linux.env at $1.
+# The prefix shadex_load_config settles on for the checkout, with linux.env at $1.
 loaded_prefix() {
   (
     scrub_env
-    export LARP_LINUX_CONFIG="$1"
+    export SHADEX_LINUX_CONFIG="$1"
     # shellcheck source=/dev/null
     source "$COMMON_SH"
-    larp_load_config "$CHECKOUT" && printf '%s\n' "$WINEPREFIX"
+    shadex_load_config "$CHECKOUT" && printf '%s\n' "$WINEPREFIX"
   ) 2>&1
 }
 
@@ -145,7 +145,7 @@ CHECKOUT="$WORK/checkout"
 mkdir -p "$CHECKOUT/target/release" "$CHECKOUT/.git" "$CHECKOUT/linux"
 printf '{ outputs = { self }: { }; }\n' > "$CHECKOUT/flake.nix"
 printf '{ }\n' > "$CHECKOUT/flake.lock"
-printf 'build output\n' > "$CHECKOUT/target/release/larp.exe"
+printf 'build output\n' > "$CHECKOUT/target/release/shadex.exe"
 printf 'ref: refs/heads/main\n' > "$CHECKOUT/.git/HEAD"
 printf 'untracked\n' > "$CHECKOUT/notes.txt"
 
@@ -155,8 +155,8 @@ assert_eq "checkout: runs nix develop" "develop" "$(logged log-checkout subcomma
 assert_eq "checkout: only the flake's own files reach the store" \
   "./flake.lock ./flake.nix" "$(logged_files log-checkout)"
 assert_eq "checkout: the flake is kept under the default cache directory" \
-  "$WORK/cache/larp/nix-flake" "$(logged_base log-checkout)"
-assert_eq "checkout: arguments and LARP_IN_NIX_SHELL are passed on" \
+  "$WORK/cache/shadex/nix-flake" "$(logged_base log-checkout)"
+assert_eq "checkout: arguments and SHADEX_IN_NIX_SHELL are passed on" \
   "2|first arg|second|1" \
   "$(tr '\n' '|' < "$WORK/log-checkout/script-args" 2>/dev/null | sed 's/|$//')"
 
@@ -185,7 +185,7 @@ assert_eq "removed flake.lock: no stale lock file is used" \
   "./flake.nix" "$(logged_files log-unlocked)"
 
 # The copy appears complete or not at all: it is not there while it is filled.
-out="$(reexec "$CHECKOUT" log-fill "LARP_LINUX_CACHE=$WORK/fill" "CP_LOG=$WORK/log-fill/cp")"
+out="$(reexec "$CHECKOUT" log-fill "SHADEX_LINUX_CACHE=$WORK/fill" "CP_LOG=$WORK/log-fill/cp")"
 assert_eq "filling a copy: it is not visible until it is complete" \
   "finished copies during cp: " "$(logged log-fill cp)"
 assert_eq "filling a copy: nothing temporary is left behind" "" \
@@ -193,7 +193,7 @@ assert_eq "filling a copy: nothing temporary is left behind" "" \
 
 # A file that cannot be copied: no dev shell, and no half-filled copy to pick
 # up on the next run.
-out="$(reexec "$CHECKOUT" log-cp-fails "LARP_LINUX_CACHE=$WORK/cp-fails" CP_FAIL=1)"
+out="$(reexec "$CHECKOUT" log-cp-fails "SHADEX_LINUX_CACHE=$WORK/cp-fails" CP_FAIL=1)"
 assert_eq "copy fails: returns 1" "returned 1" "$out"
 assert_eq "copy fails: nix is not run" "no" \
   "$([[ -e "$WORK/log-cp-fails/subcommand" ]] && echo yes || echo no)"
@@ -225,7 +225,7 @@ assert_eq "empty hash: returns 1, nix is not run" "returned 1|no" \
 # a copy is never visible half-filled is the "filling a copy" case above.)
 printf '{ }\n' > "$CHECKOUT/flake.lock"
 for i in 1 2 3 4 5 6 7 8; do
-  reexec "$CHECKOUT" "log-together-$i" "LARP_LINUX_CACHE=$WORK/together" > "$WORK/out-together-$i" &
+  reexec "$CHECKOUT" "log-together-$i" "SHADEX_LINUX_CACHE=$WORK/together" > "$WORK/out-together-$i" &
 done
 wait
 together=""
@@ -239,37 +239,37 @@ assert_eq "started together: one copy, nothing temporary left behind" "1" \
   "$(find "$WORK/together/nix-flake" -mindepth 1 -maxdepth 1 | wc -l)"
 
 # The cache directory is the one the scripts use for everything else.
-out="$(reexec "$CHECKOUT" log-cache "LARP_LINUX_CACHE=$WORK/elsewhere")"
-assert_eq "LARP_LINUX_CACHE: the flake is kept under it" \
+out="$(reexec "$CHECKOUT" log-cache "SHADEX_LINUX_CACHE=$WORK/elsewhere")"
+assert_eq "SHADEX_LINUX_CACHE: the flake is kept under it" \
   "$WORK/elsewhere/nix-flake" "$(logged_base log-cache)"
 
-out="$(reexec "$CHECKOUT" log-home "LARP_HOME=$WORK/larp-home")"
-assert_eq "LARP_HOME: the flake is kept under its cache directory" \
-  "$WORK/larp-home/cache/nix-flake" "$(logged_base log-home)"
+out="$(reexec "$CHECKOUT" log-home "SHADEX_HOME=$WORK/shadex-home")"
+assert_eq "SHADEX_HOME: the flake is kept under its cache directory" \
+  "$WORK/shadex-home/cache/nix-flake" "$(logged_base log-home)"
 
 # build.sh does not load linux.env itself.
-printf 'LARP_HOME="%s"\n' "$WORK/configured-home" > "$WORK/linux.env"
-out="$(reexec "$CHECKOUT" log-config "LARP_LINUX_CONFIG=$WORK/linux.env")"
-assert_eq "LARP_HOME in linux.env: the flake is kept under its cache directory" \
+printf 'SHADEX_HOME="%s"\n' "$WORK/configured-home" > "$WORK/linux.env"
+out="$(reexec "$CHECKOUT" log-config "SHADEX_LINUX_CONFIG=$WORK/linux.env")"
+assert_eq "SHADEX_HOME in linux.env: the flake is kept under its cache directory" \
   "$WORK/configured-home/cache/nix-flake" "$(logged_base log-config)"
 
 # linux.env is sourced inside a function, where `declare` makes a local.
-printf 'declare -x LARP_HOME="%s"\n' "$WORK/declared-home" > "$WORK/declare.env"
-out="$(reexec "$CHECKOUT" log-declare "LARP_LINUX_CONFIG=$WORK/declare.env")"
-assert_eq "LARP_HOME declared in linux.env: the flake is kept under its cache directory" \
+printf 'declare -x SHADEX_HOME="%s"\n' "$WORK/declared-home" > "$WORK/declare.env"
+out="$(reexec "$CHECKOUT" log-declare "SHADEX_LINUX_CONFIG=$WORK/declare.env")"
+assert_eq "SHADEX_HOME declared in linux.env: the flake is kept under its cache directory" \
   "$WORK/declared-home/cache/nix-flake" "$(logged_base log-declare)"
-assert_eq "LARP_HOME declared in linux.env: larp_load_config puts the prefix under it" \
+assert_eq "SHADEX_HOME declared in linux.env: shadex_load_config puts the prefix under it" \
   "$WORK/declared-home/pfx" "$(loaded_prefix "$WORK/declare.env")"
 
 # build.sh loads no configuration, so one that setup.sh and run.sh refuse (a
 # prefix inside the checkout) must not keep it out of the dev shell.
-out="$(reexec "$CHECKOUT" log-refused "WINEPREFIX=$CHECKOUT/pfx" "LARP_LINUX_DATA=$CHECKOUT/data")"
-assert_eq "configuration larp_load_config refuses: the script is still exec'd" "|develop|" \
+out="$(reexec "$CHECKOUT" log-refused "WINEPREFIX=$CHECKOUT/pfx" "SHADEX_LINUX_DATA=$CHECKOUT/data")"
+assert_eq "configuration shadex_load_config refuses: the script is still exec'd" "|develop|" \
   "$out|$(logged log-refused subcommand)|$(logged log-refused stderr)"
 
 # A `path:` flake reference is a URL.
 AWKWARD="$WORK/my cache #1 100% é"
-out="$(reexec "$CHECKOUT" log-awkward "LARP_LINUX_CACHE=$AWKWARD")"
+out="$(reexec "$CHECKOUT" log-awkward "SHADEX_LINUX_CACHE=$AWKWARD")"
 assert_eq "awkward cache path: the script is exec'd in the dev shell" "" "$out"
 assert_eq "awkward cache path: nix is handed that directory" \
   "$AWKWARD/nix-flake" "$(logged_base log-awkward)"
@@ -279,14 +279,14 @@ assert_eq "awkward cache path: the flake reference is percent-encoded" "encoded"
 # Nix refuses a flake directory that is a symlink.
 mkdir -p "$WORK/linked" "$WORK/real-nix-flake"
 ln -s "$WORK/real-nix-flake" "$WORK/linked/nix-flake"
-out="$(reexec "$CHECKOUT" log-linked "LARP_LINUX_CACHE=$WORK/linked")"
+out="$(reexec "$CHECKOUT" log-linked "SHADEX_LINUX_CACHE=$WORK/linked")"
 assert_eq "symlinked nix-flake: nix is handed the directory it points to" \
   "$WORK/real-nix-flake" "$(logged_base log-linked)"
 
 # A release folder ships the scripts and the binary, but no flake.
 RELEASE="$WORK/release"
 mkdir -p "$RELEASE/bin" "$RELEASE/linux"
-printf 'binary\n' > "$RELEASE/bin/larp.exe"
+printf 'binary\n' > "$RELEASE/bin/shadex.exe"
 
 out="$(reexec "$RELEASE" log-release)"
 assert_eq "release folder: returns 1 so the caller reports the missing tools" "returned 1" "$out"
@@ -294,9 +294,9 @@ assert_eq "release folder: nix is not run" "no" \
   "$([[ -e "$WORK/log-release/subcommand" ]] && echo yes || echo no)"
 assert_eq "release folder: nothing is printed" "" "$(logged log-release stderr)"
 
-out="$(reexec "$CHECKOUT" log-optout LARP_NO_NIX_AUTO=1)"
-assert_eq "LARP_NO_NIX_AUTO=1: returns 1" "returned 1" "$out"
-assert_eq "LARP_NO_NIX_AUTO=1: nix is not run" "no" \
+out="$(reexec "$CHECKOUT" log-optout SHADEX_NO_NIX_AUTO=1)"
+assert_eq "SHADEX_NO_NIX_AUTO=1: returns 1" "returned 1" "$out"
+assert_eq "SHADEX_NO_NIX_AUTO=1: nix is not run" "no" \
   "$([[ -e "$WORK/log-optout/subcommand" ]] && echo yes || echo no)"
 
 if [[ "$FAILED" -ne 0 ]]; then

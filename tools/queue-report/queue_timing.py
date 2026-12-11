@@ -1,4 +1,4 @@
-"""Summarize LARP_CARD_TIMES submission histograms over a UTC interval."""
+"""Summarize SHADEX_CARD_TIMES submission histograms over a UTC interval."""
 import argparse
 import json
 import re
@@ -90,7 +90,7 @@ def unwrap(lines):
     or a previous line that already shows a histogram report, which a narrower console breaks earlier.
 
     Windows PowerShell's `2>&1 | Tee-Object` breaks a line longer than the console's width without adding
-    anything, and every line larp logs starts with its time (under any "<name>.exe : " prefix). Each join is
+    anything, and every line shadex logs starts with its time (under any "<name>.exe : " prefix). Each join is
     marked with JOIN.
     """
     text = previous = ""

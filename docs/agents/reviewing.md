@@ -23,7 +23,7 @@ unless a privileged job consumes what it produces.
 - Inspect changes to anything that changes what CI executes:
   `.github/workflows/`, `**/build.rs`, `**/Cargo.toml`, `Cargo.lock` (new
   crates and their build scripts), `.cargo/config.toml`, `rust-toolchain.toml`.
-- Scan the PR's added Rust lines for things a larp change has no reason to do
+- Scan the PR's added Rust lines for things a shadex change has no reason to do
   in CI: network access, spawning processes, reading tokens or the
   environment wholesale, encoded blobs.
 

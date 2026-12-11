@@ -1,7 +1,7 @@
 # The translated shader cache hashes these sources verbatim.
 # Keep cache keys stable across Git checkout settings.
-crates/larp-shader/src/**/*.rs text eol=lf
-crates/larp-gpu/src/shader_cache.rs text eol=lf
+crates/shadex-shader/src/**/*.rs text eol=lf
+crates/shadex-gpu/src/shader_cache.rs text eol=lf
 # Shell scripts must never ship with CRLF (env: 'bash\r': No such file or directory).
 linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf

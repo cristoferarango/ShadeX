@@ -19,26 +19,26 @@ that already exists, call it; when it repeats logic, write the helper and
 move the copies onto it in the same PR, or in one right after.
 
 The on/off switches are the worked example. Each reader used to test the
-variable its own way, so `LARP_D3D12_DEBUG=0` turned the debug layer *on*
-(`=0` is still "set"), and cmd's `set LARP_X=0 && ...` stores `"0 "`, which
+variable its own way, so `SHADEX_D3D12_DEBUG=0` turned the debug layer *on*
+(`=0` is still "set"), and cmd's `set SHADEX_X=0 && ...` stores `"0 "`, which
 broke an exact comparison.
 
 Rejected:
 
 ```rust
 // Presence is the switch: =0 turns it on, and every reader decides alone.
-let dred = std::env::var_os("LARP_D3D12_DRED").is_some();
-let named = std::env::var("LARP_NAME_OBJECTS").as_deref() == Ok("1");
+let dred = std::env::var_os("SHADEX_D3D12_DRED").is_some();
+let named = std::env::var("SHADEX_NAME_OBJECTS").as_deref() == Ok("1");
 ```
 
 Accepted:
 
 ```rust
-// One reading for every switch (crates/larp-core/src/switch.rs):
+// One reading for every switch (crates/shadex-core/src/switch.rs):
 // 1/on/true/yes on; 0/off/false/no/empty off; case and spaces ignored;
 // anything else on, with a warning.
-let dred = larp_core::switch::on("LARP_D3D12_DRED");
-let named = larp_core::switch::on("LARP_NAME_OBJECTS");
+let dred = shadex_core::switch::on("SHADEX_D3D12_DRED");
+let named = shadex_core::switch::on("SHADEX_NAME_OBJECTS");
 ```
 
 A switch of another shape (default-on, opt-in only on an exact word, a
@@ -49,7 +49,7 @@ number) gets a new function in `switch.rs` beside `on`, not a local parser.
 - Build base and head, and run both on the same machine.
 - Alternate the runs (base, head, base, head, ...) at least three times each
   to cancel machine drift; compare medians, and report the spread.
-- `larp translate` needs the title's own shader files, given as an explicit
+- `shadex translate` needs the title's own shader files, given as an explicit
   path. Contributors without the game can't produce these numbers; say so.
 - Report which programs' emitted DXIL changed (count and the largest byte
   deltas), and translation failures gained or lost. For a shader PR that's

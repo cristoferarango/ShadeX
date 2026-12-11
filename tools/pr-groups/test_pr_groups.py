@@ -41,9 +41,9 @@ class LinkTests(unittest.TestCase):
 
     def test_repo_reference_and_url_link_like_a_number(self):
         prs = [
-            pr(1, body="Fixes ShadeX/larp#12"),
-            pr(2, body="Closes https://github.com/ShadeX/larp/issues/12"),
-            pr(3, body="Supersedes https://github.com/ShadeX/larp/pull/1"),
+            pr(1, body="Fixes ShadeX/shadex#12"),
+            pr(2, body="Closes https://github.com/ShadeX/shadex/issues/12"),
+            pr(3, body="Supersedes https://github.com/ShadeX/shadex/pull/1"),
         ]
         links = pr_groups.find_links(prs)
         self.assertEqual(links[(1, 2)]["refs"], {12})
@@ -61,7 +61,7 @@ class LinkTests(unittest.TestCase):
             pr(1663),
             pr(771, body="- [x] Depends on: `#1663` (and sequential coordination)"),
             pr(2421),
-            pr(4235, body="Based on [#2421](https://github.com/ShadeX/larp/pull/2421)."),
+            pr(4235, body="Based on [#2421](https://github.com/ShadeX/shadex/pull/2421)."),
             pr(3582),
             pr(4079, body="merge `#4079` first and close `#3582` as superseded"),
             pr(2776),
@@ -99,7 +99,7 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(pr_groups.refs(pr(1, body=body)), set())
 
     def test_hub_noise_and_other_bases_do_not_link(self):
-        hub = "crates/larp-gpu/src/host.rs"
+        hub = "crates/shadex-gpu/src/host.rs"
         prs = [pr(n, files=[hub, "docs/x.md", "Cargo.toml"]) for n in range(1, pr_groups.HUB_LIMIT + 2)]
         prs += [pr(100, files=["src/only.rs"], base="amd-test"), pr(101, files=["src/only.rs"])]
         self.assertEqual(pr_groups.find_links(prs), {})
@@ -315,7 +315,7 @@ class FetchTests(unittest.TestCase):
 
                 with mock.patch.object(pr_groups, "gh", fake_gh):
                     with self.assertRaises(SystemExit) as cm:
-                        pr_groups.fetch_open_prs("ShadeX/larp")
+                        pr_groups.fetch_open_prs("ShadeX/shadex")
                 self.assertIn("pagination", str(cm.exception))
                 self.assertLessEqual(len(calls), 2)
 

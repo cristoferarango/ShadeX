@@ -14,9 +14,9 @@ Thank you for helping improve ShadeX.
 ## Local checks
 
 ```powershell
-cargo test -p larp-gpu --lib zero_gs
-cargo test -p larp-gpu --lib expand_rect
-cargo build --release -p larp
+cargo test -p shadex-gpu --lib zero_gs
+cargo test -p shadex-gpu --lib expand_rect
+cargo build --release -p shadex
 ```
 
 Community: [Discord](https://discord.gg/h46HgH7Xd)
