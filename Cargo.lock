@@ -369,7 +369,7 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "shadex"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-core"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -402,11 +402,11 @@ dependencies = [
 
 [[package]]
 name = "shadex-formats"
-version = "0.1.0"
+version = "1.0.1"
 
 [[package]]
 name = "shadex-game"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "memchr",
  "shadex-core",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-gpu"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-hle"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-loader"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-pe"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "object",
  "thiserror",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-pipeline"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-shader"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "shadex-tracy",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "shadex-tracy"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
