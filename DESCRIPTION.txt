@@ -1,0 +1,1 @@
+ShadeX afina la capa Series en PC: shaders más ligeros, imagen estable y mejor fluidez en zonas densas. Pensado para ultrawide, DLSS y teclado/ratón, con un perfil único Series X que prioriza calidad limpia, menos tirones y rendimiento constante también en equipos más justos sin sacrificar detalle.
