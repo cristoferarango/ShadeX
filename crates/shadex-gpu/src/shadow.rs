@@ -1226,8 +1226,8 @@ fn note_whole(took: std::time::Duration, bytes: usize) {
 
 /// The spans a read of title memory is cut into for [`wide`], and the least
 /// one is cut at all.
-const READ_SPLIT: usize = 1 << 20;
-const READ_SPLIT_LEAST: usize = 4 << 20;
+const READ_SPLIT: usize = 512 << 10;
+const READ_SPLIT_LEAST: usize = 2 << 20;
 
 /// Whether a read of `len` bytes is worth cutting for [`wide`] now, and how
 /// many pieces.
