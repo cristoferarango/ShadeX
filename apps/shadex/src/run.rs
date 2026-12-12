@@ -155,6 +155,7 @@ pub fn run(
     //       no controller at all                   -> keyboard key caps
     //   SHADEX_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   SHADEX_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //     (a control bound to both a key and a mouse button shows both)
     //   SHADEX_PROMPTS=xbox: keep stock Xbox prompts
     {
         use shadex_game::prompts::Style;

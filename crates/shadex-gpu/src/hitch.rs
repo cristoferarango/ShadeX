@@ -270,6 +270,19 @@ impl Machine {
     }
 }
 
+/// The calling thread's id, the same number the stall dump names threads by.
+fn current_thread() -> u32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: a plain call; the id of the calling thread.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// [`Machine::now`] from the kernel's own counters: this thread's times
 /// (`GetThreadTimes`), the process's (`GetProcessTimes`), its transfers
 /// (`GetProcessIoCounters`) and its page faults (`K32GetProcessMemoryInfo`).
@@ -455,6 +468,10 @@ struct Watch {
     /// The length of the frame before this one, for the comparison a rate
     /// hides: a 926 ms frame says little without the 44 ms ones around it.
     before_ms: f64,
+    /// The thread of the present before, so a frame presented by another
+    /// thread than that one is said as such: its own processor time then says
+    /// nothing of the frame, since that thread did not present it.
+    thread: u32,
     /// The longest frame since the line before it, and how many were said
     /// since then.
     longest: f64,
@@ -476,6 +493,7 @@ pub(crate) fn present(now: Instant) {
     // Cheap, and three calls that stay in the kernel: what the machine spent
     // on the frame is what tells a title busy from one not running at all.
     let machine = Machine::now();
+    let thread = current_thread();
     // Held across the line: a second presenter (one is the rule) waits, and
     // the frame that waits is measured from the same present as before.
     let Ok(mut guard) = WATCH.lock() else { return };
@@ -485,6 +503,7 @@ pub(crate) fn present(now: Instant) {
             counts: now_counts,
             machine,
             before_ms: 0.0,
+            thread,
             longest: 0.0,
             said: 0,
             dumped: None,
@@ -503,10 +522,12 @@ pub(crate) fn present(now: Instant) {
         _ => None,
     };
     let previous_ms = before.before_ms;
+    let previous_thread = before.thread;
     before.counts = now_counts;
     before.machine = machine;
     before.at = now;
     before.before_ms = took;
+    before.thread = thread;
     if took < threshold {
         return;
     }
@@ -521,7 +542,7 @@ pub(crate) fn present(now: Instant) {
         before.dumped = Some(now);
     }
     drop(guard);
-    let text = line(took, previous_ms, said, longest, ours, &d, spent);
+    let text = line(took, previous_ms, said, longest, ours, &d, spent, (previous_thread, thread));
     tracing::warn!("{text}");
     append(&text);
     if say_threads {
@@ -570,7 +591,16 @@ fn chrono_free_stamp() -> String {
 /// The line of a frame of `took` ms, after one of `before_ms`, the `said`-th
 /// since the last line (its longest `longest`), `ours` of it inside our own
 /// present call, with `d` the work the counters saw.
-fn line(took: f64, before_ms: f64, said: u64, longest: f64, ours: f64, d: &Delta, spent: Option<Machine>) -> String {
+fn line(
+    took: f64,
+    before_ms: f64,
+    said: u64,
+    longest: f64,
+    ours: f64,
+    d: &Delta,
+    spent: Option<Machine>,
+    threads: (u32, u32),
+) -> String {
     let ms = |us: u64| us as f64 / 1e3;
     let card = crate::cardmem::figures();
     let (drawn, dropped) = (crate::draw::drawn(), crate::draw::dropped_now());
@@ -608,18 +638,26 @@ fn line(took: f64, before_ms: f64, said: u64, longest: f64, ours: f64, d: &Delta
         // the processor time of the thread that presents (the title's frame
         // is that thread's) answers it, and with it the kernel's share and
         // what the process read.
+        let (before_thread, thread) = threads;
+        let moved = before_thread != 0 && before_thread != thread;
         let mine = m.mine_us() as f64 / 1e3;
         let user = m.self_user_us as f64 / 1e3;
         let kernel = m.self_kernel_us as f64 / 1e3;
         let all = m.all_us() as f64 / 1e3;
         let outside = (took - ours).max(0.0);
-        let verdict = if all >= 0.5 * took && mine < 0.25 * all {
+        let verdict = if moved {
+            "another thread presented this frame than the one before it, so the processor time above is of the new \
+             one only: the frame itself was worked on the thread that presented before (the title entering its \
+             first world, or a load screen of its own)"
+                .to_owned()
+        } else if all >= 0.5 * took && mine < 0.25 * all {
             "other threads of the process filled it, not the one that presents: the title's frame itself was not what \
              took them"
                 .to_owned()
         } else if outside >= 100.0 && mine < 0.10 * took {
-            "the thread that presents used almost none of the processor in that frame: it was not given the \
-             processor, or it waited inside the kernel"
+            "the thread that presents used almost none of the processor in that frame, and it kept presenting: it \
+             was blocked on something of the process, not run out of the processor (a higher priority would not move \
+             it)"
                 .to_owned()
         } else if kernel > user.max(1.0) && kernel > 0.25 * took {
             "most of the presenting thread's processor time was the kernel's: paging, the driver, or the disk"
@@ -630,10 +668,10 @@ fn line(took: f64, before_ms: f64, said: u64, longest: f64, ours: f64, d: &Delta
             "nothing of ours and no single cost above explains it: see the thread dump".to_owned()
         };
         parts.push(format!(
-            "the thread that presents used {mine:.1} ms of the processor in that frame ({user:.1} ms of it in the \
-             title's code, {kernel:.1} ms with the kernel's: paging, the driver, the disk), every thread of ours \
-             together {all:.1} ms ({:.1} cores kept busy), the process read {:.1} MB and wrote {:.1} MB and took {} \
-             faults — {verdict}",
+            "the thread that presents (id {thread}) used {mine:.1} ms of the processor in that frame ({user:.1} ms \
+             of it in the title's code, {kernel:.1} ms with the kernel's: paging, the driver, the disk), every thread \
+             of ours together {all:.1} ms ({:.1} cores kept busy), the process read {:.1} MB and wrote {:.1} MB and \
+             took {} faults — {verdict}",
             all / took.max(0.001),
             m.read as f64 / 1e6,
             m.write as f64 / 1e6,

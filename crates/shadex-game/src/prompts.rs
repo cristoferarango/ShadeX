@@ -249,10 +249,12 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. Stick directions explicitly left empty
-/// (right stick unbound, or left stick when `left_stick_drag` is bound)
-/// render as directional mouse-movement vector icons; any other control that
-/// none of its keys can name keeps its gamepad picture.
+/// when keys were given already. A control bound to both a mouse button and a
+/// key shows the two side by side, the letter first ([`both_layout_for`]);
+/// stick directions explicitly left empty (right stick unbound, or left stick
+/// when `left_stick_drag` is bound) render as directional mouse-movement
+/// vector icons; any other control that none of its keys can name keeps its
+/// gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
@@ -489,6 +491,31 @@ fn mouse_button_for(
         return None;
     };
     control_key(bound, control).and_then(mouse_icons::MouseButton::from_virtual_key)
+}
+
+/// A single control bound both to a mouse button and to a key with a label:
+/// the icon shows the key's cap and the mouse beside it, the letter first
+/// ([`MultiLayout::Horizontal2`]), so neither of the two hides the other. A
+/// trigger bound to `X` and to the left button is the press of either, and
+/// the prompt says both. `None` when the control has only one of the two, and
+/// the key-cap and mouse paths already cover it.
+fn both_layout_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<MultiLayout> {
+    let &[control] = controls else {
+        return None;
+    };
+    let bound = bound?;
+    let mut button = None;
+    let mut text = None;
+    for &vk in bound.iter().filter(|(to, _)| *to == control).flat_map(|(_, keys)| keys) {
+        match mouse_icons::MouseButton::from_virtual_key(vk) {
+            Some(found) => button = button.or(Some(found)),
+            None => text = text.or_else(|| key_label(vk)),
+        }
+    }
+    Some(MultiLayout::Horizontal2([SlotInput::Key(text?), SlotInput::Mouse(button?)]))
 }
 
 /// When KB/M bindings explicitly leave directional stick entries empty
@@ -978,11 +1005,21 @@ fn key_caps_with_bound(
             continue;
         };
         if icon_controls.len() == 1 {
-            if mouse_button_for(bound, icon_controls).is_some() {
-                continue;
-            }
-            let Some(keys) = labels_for(bound, icon_controls) else {
-                continue;
+            // A control bound to both a key and a mouse button shows both, so
+            // its letter needs a glyph even though the mouse draws itself.
+            let both: Option<Vec<&'static str>> = both_layout_for(bound, icon_controls)
+                .map(|layout| layout.key_labels().collect());
+            let keys = match both {
+                Some(keys) => keys,
+                None => {
+                    if mouse_button_for(bound, icon_controls).is_some() {
+                        continue;
+                    }
+                    let Some(keys) = labels_for(bound, icon_controls) else {
+                        continue;
+                    };
+                    keys
+                }
             };
             for character in keys.into_iter().flat_map(str::chars) {
                 if asked.insert(character)
@@ -1017,6 +1054,14 @@ fn key_caps_with_bound(
                 bodies.extend(move_bodies);
             }
             continue;
+        }
+        if let Some(layout) = both_layout_for(bound, icon_controls) {
+            // The letter and the mouse it shares the button with: only a
+            // picture that can draw both is replaced, the rest fall through.
+            if let Some(both_bodies) = render_multi_icon(layout, shapes, &glyphs) {
+                bodies.extend(both_bodies);
+                continue;
+            }
         }
         if let Some(button) = mouse_button_for(bound, icon_controls) {
             if let Some(mouse_bodies) = mouse_icons::render_mouse_icon(button, shapes) {
@@ -2336,6 +2381,52 @@ mod tests {
         assert!(queried.contains(&'X'));
         assert!(!queried.contains(&'M'), "should not query 'M' for M4: {queried:?}");
         assert!(!queried.contains(&'4'), "should not query '4' for M4: {queried:?}");
+    }
+
+    #[test]
+    fn a_control_bound_to_a_key_and_a_mouse_button_shows_both_the_letter_and_the_mouse() {
+        use shadex_formats::gfx::Movie;
+
+        use super::mouse_icons::{ACCENT_PINK, MouseButton};
+        use super::{MultiLayout, SlotInput, both_layout_for, key_caps_with_bound};
+
+        // The triggers' default bindings: the letter drives them, and so do
+        // the two main mouse buttons. The prompt must not drop the letter.
+        let bound = vec![
+            (PadControl::RightTrigger, vec![0x01, b'X']), // LMB + X
+            (PadControl::LeftTrigger, vec![0x02, b'Z']),  // RMB + Z
+            (PadControl::RightShoulder, vec![0x06]),      // M5 only: no letter to show
+        ];
+        assert_eq!(
+            both_layout_for(Some(&bound), &[PadControl::RightTrigger]),
+            Some(MultiLayout::Horizontal2([
+                SlotInput::Key("X"),
+                SlotInput::Mouse(MouseButton::Left),
+            ]))
+        );
+        assert_eq!(
+            both_layout_for(Some(&bound), &[PadControl::LeftTrigger]),
+            Some(MultiLayout::Horizontal2([
+                SlotInput::Key("Z"),
+                SlotInput::Mouse(MouseButton::Right),
+            ]))
+        );
+        // A mouse-only control stays a mouse icon alone.
+        assert_eq!(both_layout_for(Some(&bound), &[PadControl::RightShoulder]), None);
+
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square)
+            .expect("letter and mouse draw together");
+        let parsed = Movie::parse(&redrawn).unwrap();
+        // Both halves are painted: the key cap on the left (its letter cut
+        // into the black frame), the mouse's active button on the right.
+        let white = parsed.shape_look(3700).expect("right trigger's first shape");
+        assert_eq!(white.rgba, Some(super::mouse_icons::INACTIVE_WHITE));
+        assert!(white.low.x < 0, "the key's cap spans the left half: {white:?}");
+        let black = parsed.shape_look(3701).expect("right trigger's second shape");
+        assert_eq!(black.rgba, Some(super::mouse_icons::CASING_BLACK));
+        let pink = parsed.shape_look(3702).expect("right trigger's third shape");
+        assert_eq!(pink.rgba, Some(ACCENT_PINK));
+        assert!(pink.low.x > 640, "the mouse's button sits on the right: {pink:?}");
     }
 
     #[test]
