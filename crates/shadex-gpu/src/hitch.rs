@@ -642,6 +642,10 @@ struct Watch {
     said: u64,
     /// The last thread dump.
     dumped: Option<Instant>,
+    /// The title's pages given back to the system as of this present
+    /// (`crate::mips::given_up_bytes`), so a frame's faults can be laid
+    /// against the pages that were taken out of the working set before it.
+    given_up: u64,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -680,6 +684,7 @@ pub(crate) fn present(now: Instant) {
             longest: 0.0,
             said: 0,
             dumped: None,
+            given_up: crate::mips::given_up_bytes(),
         });
         return;
     };
@@ -696,6 +701,11 @@ pub(crate) fn present(now: Instant) {
     };
     let previous_ms = before.before_ms;
     let previous_thread = before.thread;
+    // The title's pages taken out of the working set since the last present:
+    // each of them is a fault the next touch of it pays.
+    let given_total = crate::mips::given_up_bytes();
+    let given = given_total.saturating_sub(before.given_up);
+    before.given_up = given_total;
     before.counts = now_counts;
     before.machine = machine;
     before.at = now;
@@ -715,7 +725,7 @@ pub(crate) fn present(now: Instant) {
         before.dumped = Some(now);
     }
     drop(guard);
-    let text = line(took, previous_ms, said, longest, ours, &d, spent, (previous_thread, thread));
+    let text = line(took, previous_ms, said, longest, ours, &d, spent, (previous_thread, thread), given);
     tracing::warn!("{text}");
     append(&text);
     if say_threads {
@@ -773,6 +783,7 @@ fn line(
     d: &Delta,
     spent: Option<Machine>,
     threads: (u32, u32),
+    given: u64,
 ) -> String {
     let ms = |us: u64| us as f64 / 1e3;
     // The counters of a submission's own preparation are nanoseconds (most
@@ -912,6 +923,14 @@ fn line(
             m.write as f64 / 1e6,
             m.faults,
             m.guard_faults,
+        ));
+    }
+    if given > 0 {
+        parts.push(format!(
+            "of the title's pages, {:.1} MB were taken out of the process's working set before this frame, so a \
+             fault the next time each is touched (that is what DiscardVirtualMemory does, and it was done to every \
+             streamed resource placed; SHADEX_GIVE_UP_PAGES=1 asks for it)",
+            given as f64 / 1e6,
         ));
     }
     #[cfg(feature = "diagnostics")]

@@ -246,6 +246,29 @@ fn give_up(pages: &[(usize, usize)]) {
     if pages.is_empty() {
         return;
     }
+    // Off unless asked for. `DiscardVirtualMemory` takes the pages out of the
+    // process's working set at once and leaves their content in the standby
+    // list, and a page out of the working set is a fault the next time it is
+    // touched (a soft one: the content is still there). The premise above is
+    // that nothing touches these pages again, and the frames say otherwise:
+    // one run's stalls (`logs/hitch.log`, `data/stalls.log`) took 160,000 to
+    // 540,000 faults in a single frame while reading only 30-60 MB from disk
+    // and with the machine holding some 30 GB of RAM free, which is a fault
+    // for every 4 KiB of about 2 GB of pages the frame touched after they
+    // were taken out of it. On the host this ports to, the RAM saved is not
+    // worth a frame's worth of faults: 24.5 GB committed, 6.6 GB resident,
+    // 30 GB of RAM free. `SHADEX_GIVE_UP_PAGES=1` gives the pages up as
+    // before, and the periodic line counts what each does
+    // (`crate::mips::given_up`).
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("SHADEX_GIVE_UP_PAGES").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        })
+    }) {
+        return;
+    }
     let _zone = shadex_tracy::zone!("streamed: loaded textures' pages given up");
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
     for &(a, b) in pages {
