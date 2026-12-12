@@ -251,6 +251,17 @@ fn after_s() -> u64 {
     *S.get_or_init(|| parse_stall_s(std::env::var("SHADEX_STALL_S").ok().as_deref()))
 }
 
+/// A frame still running after this long is said with what its thread waits
+/// on ([`crate::hitch::waits_on`]), once each: a hitch the frame line reports
+/// only after it ends, while the wait that filled it is what is wanted.
+const LONG_FRAME: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A frame still running after this long dumps every thread's stack as well:
+/// the wait chain names a lock and the thread that holds it, but a plain
+/// event it can only name as the thread itself, and the stack says which call
+/// of ours or of the title waits on it.
+const STACK_FRAME: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// The stacks' reason at the `said`-th report of one stall: the first report
 /// and the second, so a stall that ends before three times `SHADEX_STALL_S` -
 /// a tester's 20.7 s gap on a 20 s threshold, whose submitting thread sat
@@ -313,6 +324,8 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
+            // The long frame already named with what its thread waits on.
+            let mut named: Option<u64> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -320,7 +333,34 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    named = None;
                     continue;
+                }
+                // A frame still running after this long, even though frames
+                // keep coming after it, is named with what the thread that
+                // presents waits on: a frame of 1.5 s in which that thread
+                // used 15 ms of the processor was blocked, and only the
+                // system's own wait chain says on what.
+                if named != Some(frame)
+                    && let Some((thread, at)) = crate::hitch::presenting()
+                    && at.elapsed() >= LONG_FRAME
+                {
+                    named = Some(frame);
+                    say(&format!(
+                        "a frame of {} ms is still running (frame {frame}): {}",
+                        at.elapsed().as_millis(),
+                        crate::hitch::waits_on(thread),
+                    ));
+                }
+                // The wait chain names a lock, never a plain event: the
+                // stacks of every thread name the call the thread is in, and
+                // with it the event's keeper. Once per run, and only for a
+                // frame this long.
+                if named == Some(frame)
+                    && let Some((_, at)) = crate::hitch::presenting()
+                    && at.elapsed() >= STACK_FRAME
+                {
+                    stacks("a frame still running after a second");
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {

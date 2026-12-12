@@ -270,6 +270,123 @@ impl Machine {
     }
 }
 
+/// The thread of the present now running, and when it presented last: when a
+/// frame goes long the stall observer asks what that thread waits on
+/// ([`waits_on`]), which is the one thing its own processor time cannot say.
+static PRESENTING: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// The thread of the last present and when, if one has been presented.
+pub(crate) fn presenting() -> Option<(u32, Instant)> {
+    PRESENTING.lock().ok().and_then(|held| *held)
+}
+
+/// What `thread` waits on, from the system's own wait chain: the lock or
+/// object, and the thread that holds it, in the order that thread waits. A
+/// frame of 1.5 s in which the presenting thread used 15 ms of the processor
+/// was that thread blocked on something, and this names it.
+pub(crate) fn waits_on(thread: u32) -> String {
+    #[cfg(windows)]
+    {
+        waits_on_windows(thread)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = thread;
+        "no wait chain on this system".to_owned()
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    non_upper_case_globals,
+    reason = "the names are the system's own constants, matched as such"
+)]
+fn waits_on_windows(thread: u32) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CloseThreadWaitChainSession, GetThreadWaitChain, OpenThreadWaitChainSession, WCT_MAX_NODE_COUNT,
+        WCT_OUT_OF_PROC_FLAG, WAITCHAIN_NODE_INFO, WctCriticalSectionType, WctMutexType, WctStatusAbandoned,
+        WctStatusBlocked, WctStatusError, WctStatusNoAccess, WctStatusNotOwned, WctStatusOwned, WctStatusPidOnly,
+        WctStatusPidOnlyRpcss, WctStatusRunning, WctStatusUnknown, WctThreadType,
+    };
+    /// A node's wait, as far as this module reads it.
+    #[expect(
+        non_upper_case_globals,
+        reason = "the names are the system's own constants, matched as such"
+    )]
+    fn status(what: i32) -> &'static str {
+        match what {
+            WctStatusBlocked => "blocked",
+            WctStatusRunning => "running",
+            WctStatusNoAccess => "no access to it",
+            WctStatusPidOnly => "on another process",
+            WctStatusPidOnlyRpcss => "on another process (rpcss)",
+            WctStatusOwned => "held",
+            WctStatusNotOwned => "not held",
+            WctStatusAbandoned => "abandoned",
+            WctStatusUnknown => "unknown",
+            WctStatusError => "an error",
+            _ => "not executing",
+        }
+    }
+    // SAFETY: a synchronous session, closed below; the node array is ours and
+    // `count` starts at its length, as the call documents.
+    unsafe {
+        let session = OpenThreadWaitChainSession(0, None);
+        if session.is_null() {
+            return format!("the system would not open a wait chain to say what thread {thread} waits on");
+        }
+        let mut nodes: [WAITCHAIN_NODE_INFO; WCT_MAX_NODE_COUNT as usize] =
+            std::array::from_fn(|_| WAITCHAIN_NODE_INFO::default());
+        let mut count = WCT_MAX_NODE_COUNT;
+        let mut cycle = 0;
+        let read = GetThreadWaitChain(
+            session,
+            0,
+            WCT_OUT_OF_PROC_FLAG,
+            thread,
+            &mut count,
+            nodes.as_mut_ptr(),
+            &mut cycle,
+        );
+        CloseThreadWaitChainSession(session);
+        if read == 0 || count == 0 {
+            return format!("the wait chain of thread {thread} could not be read");
+        }
+        let mut parts = vec![format!("thread {thread} waits on")];
+        for node in nodes.iter().take(count as usize) {
+            if node.ObjectType == WctThreadType {
+                let info = node.Anonymous.ThreadObject;
+                parts.push(format!(
+                    "thread {} of process {} ({} for {} ms, {} context switches)",
+                    info.ThreadId,
+                    info.ProcessId,
+                    status(node.ObjectStatus),
+                    info.WaitTime,
+                    info.ContextSwitches,
+                ));
+            } else {
+                let info = node.Anonymous.LockObject;
+                let name: String = info
+                    .ObjectName
+                    .iter()
+                    .take_while(|&&unit| unit != 0)
+                    .map(|&unit| char::from_u32(u32::from(unit)).unwrap_or('?'))
+                    .collect();
+                let kind = match node.ObjectType {
+                    WctCriticalSectionType => "a critical section",
+                    WctMutexType => "a mutex",
+                    _ => "a lock",
+                };
+                parts.push(format!("{kind} {:?} ({})", name, status(node.ObjectStatus)));
+            }
+        }
+        if cycle != 0 {
+            parts.push("(the chain is a cycle)".to_owned());
+        }
+        parts.join(" → ")
+    }
+}
+
 /// The calling thread's id, the same number the stall dump names threads by.
 fn current_thread() -> u32 {
     #[cfg(windows)]
@@ -494,6 +611,9 @@ pub(crate) fn present(now: Instant) {
     // on the frame is what tells a title busy from one not running at all.
     let machine = Machine::now();
     let thread = current_thread();
+    if let Ok(mut held) = PRESENTING.lock() {
+        *held = Some((thread, now));
+    }
     // Held across the line: a second presenter (one is the rule) waits, and
     // the frame that waits is measured from the same present as before.
     let Ok(mut guard) = WATCH.lock() else { return };
