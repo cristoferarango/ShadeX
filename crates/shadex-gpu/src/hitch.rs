@@ -775,6 +775,11 @@ fn line(
     threads: (u32, u32),
 ) -> String {
     let ms = |us: u64| us as f64 / 1e3;
+    // The counters of a submission's own preparation are nanoseconds (most
+    // copies' refreshes find nothing written and take well under a
+    // microsecond), and were printed as if microseconds: a line read 1000x
+    // too large, "preparing submissions 812.2 ms" for 0.81 ms of work.
+    let nanos = |ns: u64| ns as f64 / 1e6;
     let card = crate::cardmem::figures();
     let (drawn, dropped) = (crate::draw::drawn(), crate::draw::dropped_now());
     let making = crate::pipeline::making();
@@ -789,7 +794,7 @@ fn line(
         "waiting for the card {:.1} ms, a pipeline being made {:.1} ms, preparing submissions {:.1} ms (all threads)",
         ms(c.wait_us),
         ms(c.pipeline_wait_us),
-        ms(c.prep_us),
+        nanos(c.prep_us),
     ));
     {
         // Of the preparing, which kind of step took it, and in the copying of
@@ -807,30 +812,30 @@ fn line(
         // Before the first line there is no previous read: the totals are
         // since the process started, and the line says so.
         let first = steps_was == [0; 5];
-        if s.iter().any(|&v| v >= 1e3) {
+        if s.iter().any(|&v| v >= 1e6) {
             parts.push(format!(
                 "{}of the preparing: {:.1} ms copying the title's memory into our buffers, {:.1} ms filling them, \
                  {:.1} ms in the title's own calls, {:.1} ms refreshing the title's copies (with the write watch's \
                  asking), {:.1} ms in other steps",
                 if first { "since the process started, and " } else { "" },
-                ms(s[0] as u64),
-                ms(s[1] as u64),
-                ms(s[2] as u64),
-                ms(s[4] as u64),
-                ms(s[3] as u64),
+                nanos(s[0] as u64),
+                nanos(s[1] as u64),
+                nanos(s[2] as u64),
+                nanos(s[4] as u64),
+                nanos(s[3] as u64),
             ));
         }
-        if cd.iter().any(|&v| v >= 1e3) {
+        if cd.iter().any(|&v| v >= 1e6) {
             parts.push(format!(
                 "of that refreshing, the reading of the title's memory: {:.1} ms for {} MB of pages the write \
                  watch named written, {:.1} ms for {} MB copied whole in {} spans (memory that cannot be write-watched, \
                  so every refresh of it reads all of it), {:.1} ms asking the write watch for those pages",
-                ms(cd[0] as u64),
+                nanos(cd[0] as u64),
                 cd[1] / 1e6,
-                ms(cd[2] as u64),
+                nanos(cd[2] as u64),
                 cd[3] / 1e6,
                 cd[5],
-                ms(cd[4] as u64),
+                nanos(cd[4] as u64),
             ));
         }
     }

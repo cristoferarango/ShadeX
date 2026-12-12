@@ -263,6 +263,10 @@ pub fn run(
     // working set): the frames after a crash in the world spent 0.3-1.3 s
     // reading title memory again that had been trimmed out of it.
     shadex_hle::runtime::keep_pages_resident();
+    // And the same floor without being asked, at the run's own peak: a frame
+    // of 968 ms with 462,317 faults in it was a working set the system had
+    // trimmed (see `runtime::hold_pages`).
+    shadex_hle::runtime::hold_pages();
     // Every thread's stack when the title stops for good (the stall observer).
     shadex_hle::modules::d3d12x::stacks_at_stall(shadex_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]

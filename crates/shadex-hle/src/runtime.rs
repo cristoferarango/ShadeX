@@ -247,15 +247,12 @@ pub fn title() -> Title {
 /// A hard floor under the working set stops the trimming of what is used
 /// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE`), and with it most of that re-reading.
 ///
-/// `SHADEX_WORKING_SET_MB` names the floor, within 1-8 GiB: **nothing is set
-/// unless it names one**. It did default to an eighth of the machine's memory,
-/// and a run on a 64 GB host asked Windows for 8164 MB and was refused
-/// (error 87, an invalid parameter: a hard minimum needs
-/// `SE_INCREASE_QUOTA_NAME` and a maximum at or above it, which the process's
-/// own limits did not give). Two reasons it stays off now: a floor that
-/// cannot be set is a line of the log and nothing else, and a floor that
-/// can be set holds that much of the machine in the process whether or not
-/// the frame needs it — the opposite of what a run short of memory wants.
+/// `SHADEX_WORKING_SET_MB` names an explicit floor, within 1-8 GiB. **Not
+/// named, the floor is the run's own peak**, taken every couple of seconds
+/// ([`hold_pages`]): a working set trimmed well below the peak is raised back
+/// to it, and nothing more is asked for than the frame has already used.
+/// That keeps the pages a frame reads every frame from being thrown away
+/// and faulted back, without holding memory the run has not touched.
 pub fn keep_pages_resident() {
     use windows_sys::Win32::System::Memory::{
         GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
@@ -300,6 +297,97 @@ pub fn keep_pages_resident() {
         return;
     }
     tracing::info!(mb = floor >> 20, "working set: at least this much of the process kept in memory (SHADEX_WORKING_SET_MB)");
+}
+
+/// Keeps the working set at the run's own peak, without an asking.
+///
+/// A frame that takes a second with the processor mostly idle and a few
+/// hundred thousand faults in it is a working set the system trimmed: every
+/// page the frame reads afterwards is a fault, and each fault is time the
+/// frame spends in the kernel with nothing to show for it. One run's frames
+/// read 462,317 faults in one 968 ms frame while the processor kept 0.8 of
+/// its cores busy and no lock of ours was held (`logs/hitch.log`,
+/// `data/stalls.log`).
+///
+/// The floor here is the peak this process has reached, not a figure worked
+/// out in advance: it holds only memory a frame has already used, so it
+/// cannot take from the machine more than the run itself took. Looked at
+/// every [`HOLD_EVERY`], and only raised (a peak does not fall).
+///
+/// `SHADEX_WORKING_SET_MB=0` turns it off; a figure there keeps its pages
+/// instead ([`keep_pages_resident`]).
+pub fn hold_pages() {
+    if std::env::var("SHADEX_WORKING_SET_MB").ok().is_some_and(|v| v.trim() == "0") {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("shadex-pages".to_owned()).spawn(|| {
+        shadex_core::threads::guarded("the working set's floor", || {
+            let mut asked = 0usize;
+            let mut raised = 0usize;
+            loop {
+                std::thread::sleep(HOLD_EVERY);
+                let Some((resident, peak)) = working_set() else { continue };
+                // Trimmed well below the peak: what the last seconds of
+                // frames read is being thrown away and faulted back.
+                let lost = peak.saturating_sub(resident);
+                if lost < (HOLD_SLACK).max(peak / 10) || peak <= asked {
+                    continue;
+                }
+                asked = peak;
+                if raise_quota(peak) {
+                    raised += 1;
+                    if raised.is_power_of_two() {
+                        tracing::info!(
+                            resident_mb = resident >> 20,
+                            peak_mb = peak >> 20,
+                            "working set: the process was trimmed below what it had used; kept at its peak"
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// How often [`hold_pages`] looks at the working set.
+const HOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The least a working set is short of its peak before [`hold_pages`] raises
+/// the floor: below this, the trimming is the system doing its job.
+const HOLD_SLACK: usize = 512 << 20;
+
+/// The process's working set now and the most it has ever held, in bytes.
+fn working_set() -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: our own process, and a struct of the size given.
+    let got = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0;
+    got.then(|| (counters.WorkingSetSize, counters.PeakWorkingSetSize))
+}
+
+/// Raises the process's working-set quota so the pages it already read stay
+/// in memory, without the hard-minimum flag (which needs a privilege this
+/// process does not hold, and made an earlier attempt fail with error 87).
+fn raise_quota(peak: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let process = unsafe { GetCurrentProcess() };
+    let (mut lowest, mut highest, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: our own process; the three are written by the call.
+    if unsafe { GetProcessWorkingSetSizeEx(process, &mut lowest, &mut highest, &mut flags) } == 0 {
+        return false;
+    }
+    // The quota keeps a little over the peak: a frame that reaches it again
+    // finds its pages there rather than faulting them back.
+    let smallest = peak.saturating_add(peak / 8).max(lowest);
+    let largest = highest.max(smallest);
+    // SAFETY: as above; the maximum's own rule (hard or not) as it was, and
+    // no hard minimum.
+    unsafe { SetProcessWorkingSetSizeEx(process, smallest, largest, flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0 }
 }
 
 /// Gives the process the console's millisecond timers. Titles pace
