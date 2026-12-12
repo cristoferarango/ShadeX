@@ -105,15 +105,6 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Soft per-frame drain cap on tight VRAM after world load (Larp #2457):
-/// spreads MakeResident bursts so one submit is not a 250+ ms hitch.
-/// Soft cap on texture-upload bytes drained into the GPU copy queue per
-/// host submit after world-load on a tight (8–12 GB) card. Stops a sudden
-/// multi-hundred-MB dump from saturating the card while gameplay runs.
-const DRAIN_PACE: u64 = 32 << 20;
-/// Wider cap during world-load / on larger cards: still bounds one submit so
-/// the copy queue cannot be flooded, without starving the load.
-const DRAIN_PACE_LOAD: u64 = 96 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -1119,29 +1110,65 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Texture workers alive after [`send_late`]'s first init (submit falls
+/// back to in-line detile only when this is false).
+static TEXTURE_WORKERS_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// How many texture-translation workers to run: a small pool so Xbox→PC
+/// detile/read stays off the submit path and clears the backlog in parallel
+/// (no per-submit byte caps — the processors empty the queue).
+fn texture_worker_count() -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    ((cores + 1) / 2).clamp(2, 6)
+}
+
+struct TexturePool {
+    sends: Vec<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>,
+    next: AtomicU64,
+}
+
+/// Hands `late` to the texture worker pool (started at the first one).
+/// One channel per worker so they park and wake in parallel. Without
+/// workers the drain still reads it as a fallback.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("shadex-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    static POOL: OnceLock<Option<TexturePool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let n = texture_worker_count();
+        let mut sends = Vec::with_capacity(n);
+        let mut started = 0usize;
+        for i in 0..n {
+            let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+            let name = format!("shadex-textures-{i}");
+            let work = move || {
+                crate::host::frame_thread();
+                for late in receive {
+                    read_late(&late, false);
+                }
+            };
+            match std::thread::Builder::new().name(name).spawn(work) {
+                Ok(_) => {
+                    sends.push(Mutex::new(send));
+                    started += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("texture events: texture worker {i} failed to start: {e}");
+                    drop(send);
+                }
             }
         }
+        if started == 0 {
+            tracing::warn!("texture events: no texture workers, the drains read the textures' bytes");
+            TEXTURE_WORKERS_LIVE.store(false, Relaxed);
+            None
+        } else {
+            tracing::info!(workers = started, "texture events: Xbox→PC texture translation workers");
+            TEXTURE_WORKERS_LIVE.store(true, Relaxed);
+            Some(TexturePool { sends, next: AtomicU64::new(0) })
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
-    }
+    let Some(pool) = pool else { return };
+    let i = (pool.next.fetch_add(1, Relaxed) as usize) % pool.sends.len();
+    let _ = pool.sends[i].lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
 }
 
 struct Arena {
@@ -3820,9 +3847,10 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // Ready uploads leave now; Waiting ones the drain may read without blocking.
-    // Never wait on Bytes::Reading (texture thread owns that) — that wait was a
-    // submit-thread hitch (20→15 dips). Leave Reading for the next drain.
+    // Pipeline stage: workers own Waiting→Read (Xbox→PC detile). Submit never
+    // waits on Bytes::Reading and does not steal Waiting work when the pool is
+    // live — that hitch'd the submit path (20→15). Fallback: no workers →
+    // drain still detiles so nothing is lost.
     let waiting: Vec<Arc<Late>> = with_queue(|q| {
         q.uploads
             .iter()
@@ -3830,33 +3858,30 @@ pub(crate) fn take() -> Option<Drained> {
             .map(|p| p.late.clone())
             .collect()
     });
-    for late in &waiting {
-        read_late(late, true);
-    }
-    // Always pace: previously pacing only ran when tight_budget && phases_done,
-    // so a mis-read DXGI budget or pre-phases world stream could dump the whole
-    // Ready queue onto the GPU in one submit and peg the card.
-    let drain_cap = if crate::cardmem::tight_budget() && crate::pipeline::make::phases_done() {
-        DRAIN_PACE
+    if TEXTURE_WORKERS_LIVE.load(Relaxed) {
+        // Re-feed any Waiting still sitting (workers may have been busy); read_late
+        // is a no-op if another worker already claimed it. No byte caps — process all.
+        for late in &waiting {
+            send_late(late);
+        }
     } else {
-        DRAIN_PACE_LOAD
-    };
+        for late in &waiting {
+            read_late(late, true);
+        }
+    }
     let (pending, mirrors, unbind) = with_queue(|q| {
         if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
             return None;
         }
-        // Prefix of Ready uploads only; stop at the first still Waiting/Reading.
+        // Every Ready upload leaves this submit — no per-submit byte limit.
+        // Stop only at the first still Waiting/Reading (workers still on it).
         let mut n = 0usize;
         let mut bytes = 0u64;
         for p in &q.uploads {
             if !matches!(*p.late.state(), Bytes::Read(..)) {
                 break;
             }
-            let sz = p.late.shape.size as u64;
-            if n > 0 && bytes.saturating_add(sz) > drain_cap {
-                break;
-            }
-            bytes = bytes.saturating_add(sz);
+            bytes = bytes.saturating_add(p.late.shape.size as u64);
             n += 1;
         }
         let uploads = if n > 0 {

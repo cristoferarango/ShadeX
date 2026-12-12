@@ -2038,7 +2038,9 @@ pub fn input_given_at() -> Option<Instant> {
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
-/// World-load phases finished: post-load pacing (texture drain) may run.
+/// World-load phases finished (render phases built). Kept for callers that
+/// gate post-load behaviour; texture drain no longer byte-caps on this.
+#[allow(dead_code)]
 pub(crate) fn phases_done() -> bool {
     PHASES_DONE.load(Ordering::Relaxed)
 }

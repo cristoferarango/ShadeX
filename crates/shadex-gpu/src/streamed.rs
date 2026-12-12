@@ -102,10 +102,16 @@ impl WindowSlot {
     }
 
     fn snapshot(&self) -> Windows {
+        let mut spins = 0u32;
         loop {
             let seq1 = self.seq.load(Ordering::Acquire);
             if seq1 & 1 != 0 {
-                std::hint::spin_loop();
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             let cpu = self.cpu.load(Relaxed);
@@ -118,7 +124,12 @@ impl WindowSlot {
             if seq1 == seq2 {
                 return Windows { cpu, size, gpu };
             }
-            std::hint::spin_loop();
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
