@@ -35,8 +35,9 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcessModules, K32GetModuleBaseNameW, K32GetModuleInformation, MODULEINFO,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
-    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessAffinityMask, GetThreadDescription,
+    GetThreadTimes, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 
 const WINDOW: Duration = Duration::from_secs(5);
@@ -508,6 +509,21 @@ mod tests {
 fn report(threads: &HashMap<u32, Thread>, wall: Duration, places: &mut Places) {
     let wall_100ns = (wall.as_nanos() / 100).max(1) as f64;
     let total: u64 = threads.values().map(|t| t.used).sum();
+    // The processors the threads may run on: the process's mask. Against the
+    // process's own time it says whether the set they may use was full (a
+    // frame that misses its tick with only half the machine allowed to run
+    // its threads is a frame short of processors, not of work).
+    let (allowed, processors) = {
+        let mut mask = 0usize;
+        let mut system = 0usize;
+        // SAFETY: plain queries of this process.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system) } == 0 {
+            (0, 0)
+        } else {
+            (mask.count_ones(), system.count_ones())
+        }
+    };
+    let busy = 100.0 * total as f64 / wall_100ns;
     let mut busiest: Vec<&Thread> = threads.values().collect();
     busiest.sort_unstable_by(|a, b| b.used.cmp(&a.used));
     let mut lines = Vec::new();
@@ -588,12 +604,19 @@ fn report(threads: &HashMap<u32, Thread>, wall: Duration, places: &mut Places) {
         ));
     }
     tracing::info!(
-        "cpu (SHADEX_CPU_SAMPLE) over {:.1} s: the process {:.0}% of a core in {} threads, its processor time by the \
-         image the samples lay in: {}; the places that took the most of it: {}; the busiest, as their share of a \
-         core: {}",
+        "cpu (SHADEX_CPU_SAMPLE) over {:.1} s: the process {:.0}% of a core in {} threads, {:.1} of the {allowed} \
+         processors it may run on (the host has {processors}){}; its processor time by the image the samples lay in: \
+         {}; the places that took the most of it: {}; the busiest, as their share of a core: {}",
         wall.as_secs_f64(),
-        100.0 * total as f64 / wall_100ns,
+        busy,
         threads.len(),
+        busy / 100.0,
+        if allowed > 0 && busy >= 90.0 * f64::from(allowed) {
+            ", a processor short: every one of them was busy, so work waits in the scheduler for a processor and a \
+             thread with more could not be given one"
+        } else {
+            ""
+        },
         by_image.join(", "),
         hottest.join(", "),
         lines.join("; ")

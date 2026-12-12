@@ -10,7 +10,16 @@
 //! cores of a faster class.
 //!
 //! `SHADEX_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! - `free`, the default: nothing is bound and no mask is passed on. The
+//!   title's threads, and the layer's, run on all the processors the process
+//!   was started with and the host's scheduler places them. This is the
+//!   default because binding was measured to cost: with the title's threads
+//!   held to the host's faster cores, the world burned every one of those
+//!   (11 to 16 of 16) while 16 processors sat idle, and the frame still
+//!   missed its thirtieth of a second — the title starts over a hundred
+//!   threads, and a title given the host's processor count is built for that
+//!   many.
+//! - `fast`: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -243,19 +252,32 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let mode = parse_mode(std::env::var_os("SHADEX_CORES").as_deref());
         if mode == Mode::Free {
-            tracing::info!("thread placement: SHADEX_CORES=free; nothing is bound");
+            tracing::info!(
+                "thread placement: the title's threads run on all of the process's processors, as the host's own \
+                 scheduler places them; its console masks are not passed on (SHADEX_CORES=fast binds them to the \
+                 host's better cores, =title translates the console's masks)"
+            );
         }
         mode
     })
 }
 
 /// `SHADEX_CORES` (`fast`, `title` or `free`), as [`shadex_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
+/// reads it: anything else is [`Mode::Free`].
+///
+/// Free is the default because the alternative was measured to cost the
+/// title: with its threads bound to the host's faster cores (a 14900K's
+/// 16 hardware threads) and the rest of the machine idle, a world frame at
+/// 4K burned 11 to 16 of those 16 — the bound set was full while 16
+/// processors sat unused, and the frame still missed its 30th of a second.
+/// The title starts well over a hundred threads; a title that is given the
+/// host's processor count is built for that many, and a set smaller than
+/// that queues its threads in the scheduler instead of running them.
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     match shadex_core::switch::word_in("SHADEX_CORES", value, &["fast", "title", "free"]) {
+        Some("fast") => Mode::Fast,
         Some("title") => Mode::Title,
-        Some("free") => Mode::Free,
-        _ => Mode::Fast,
+        _ => Mode::Free,
     }
 }
 
@@ -468,7 +490,11 @@ pub extern "system" fn CreateThread(
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// better cores); in [`Mode::Free`] dropped as well, since a mask of console
+/// processors numbered from 0 names host processors here, and one console
+/// processor (the video library pins a thread to one) would pin it to a
+/// single host processor instead of the core it names on the console; in
+/// [`Mode::Title`] the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
@@ -480,6 +506,21 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
                 )
             });
             bound
+        }
+        None if mode() == Mode::Free => {
+            SAID.call_once(|| {
+                tracing::debug!(
+                    asked = listed(mask as u64),
+                    "thread placement: a title image places a thread with SetThreadAffinityMask; its console \\
+                     processors are not host processors, so it is not passed on"
+                )
+            });
+            // What the thread indeed has: the process's processors, which is
+            // what the call answers with on success.
+            let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+            let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+            let (mut allowed, mut system) = (0usize, 0usize);
+            if get(process, &mut allowed, &mut system) == 0 { 1 } else { allowed }
         }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
@@ -623,7 +664,7 @@ mod tests {
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::Fast, "unset");
+        assert_eq!(parse_mode(None), Mode::Free, "unset: the title's threads are not held to a part of the host");
         assert_eq!(mode("fast"), Mode::Fast);
         assert_eq!(mode("title"), Mode::Title);
         assert_eq!(mode("free"), Mode::Free);
@@ -632,10 +673,10 @@ mod tests {
     }
 
     #[test]
-    fn cores_mode_reads_empty_and_other_values_as_fast() {
+    fn cores_mode_reads_empty_and_other_values_as_free() {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         for value in ["", " ", "fre", "freely", "1"] {
-            assert_eq!(mode(value), Mode::Fast, "{value:?}");
+            assert_eq!(mode(value), Mode::Free, "{value:?}");
         }
     }
 
