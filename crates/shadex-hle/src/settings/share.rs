@@ -1142,7 +1142,9 @@ mod tests {
     fn a_path_with_cjk_names_fits_its_columns() {
         use shadex_core::i18n::display_width;
         let path = r"C:\Users\张伟\文档\我的游戏\存档\shadex-settings-export.ini";
-        for width in [28, 30, 31, 34, 40] {
+        // The tail alone is 26 columns, so 28 cannot hold it and the three
+        // dots: the narrowest width that keeps the whole name is 29.
+        for width in [29, 30, 31, 34, 40] {
             let s = shorten_tail(path, width);
             assert!(
                 display_width(&s) <= width,

@@ -474,6 +474,30 @@ mod tests {
     }
 
     #[test]
+    fn the_look_gets_a_diagonal_packet_whole() {
+        let pair = super::AtomicPair::new();
+        pair.add(7, -3);
+        pair.add(-2, 9);
+        assert_eq!(pair.take(), (5, 6));
+        assert_eq!(pair.take(), (0, 0), "the counts are handed out once");
+        pair.clear();
+        assert_eq!(pair.take(), (0, 0));
+    }
+
+    /// A second camera in the same engine tick gets the counts the first took
+    /// even when more than `BLEND_US` passed between the two; a camera in a
+    /// later tick does not.
+    #[test]
+    fn the_second_camera_shares_the_tick_it_run_in() {
+        let us = 10_000;
+        assert!(super::shares_latch(0x1, 0x2, us - 3_000, us, 42, 42), "same tick, 3 ms apart");
+        assert!(!super::shares_latch(0x1, 0x2, us - 3_000, us, 41, 42), "a later tick, 3 ms apart");
+        assert!(super::shares_latch(0x1, 0x2, us - 600, us, 41, 42), "a later tick, but within 1.5 ms");
+        assert!(!super::shares_latch(0x1, 0x1, us - 10, us, 42, 42), "the same camera drains again");
+        assert!(!super::shares_latch(0, 0x2, us - 10, us, 42, 42), "nothing was handed out before");
+    }
+
+    #[test]
     fn camera_live_is_true_immediately_after_fresh_last_look() {
         let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
         let prev_last = super::LAST_LOOK_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
