@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 31] = [
+const RUNTIME_ONLY: [&str; 32] = [
     "SHADEX_PRELOAD",
     "SHADEX_KEEP_GRAPHICS_PIPELINES",
     "SHADEX_KEEP_DRAWN_PIPELINES",
@@ -75,6 +75,9 @@ const RUNTIME_ONLY: [&str; 31] = [
     "SHADEX_HITCH_SAY",
     "SHADEX_HITCH_LOG",
     "SHADEX_PRESENTER_PRIORITY",
+    // How long a pipeline worker parks for a pipeline nobody waits for while
+    // the title loads (a frame long in flight): it decides no pipeline.
+    "SHADEX_PIPELINE_LOAD_GATE",
     "SHADEX_STACKS",
     "SHADEX_STACKS_AT_KILL",
     "SHADEX_TITLE_WATCHDOG",

@@ -2792,6 +2792,14 @@ fn workers() -> bool {
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
+                        // A title loading a world keeps a frame in flight for a
+                        // second or more, reading hundreds of megabytes and
+                        // taking its own page faults: a pipeline nobody waits
+                        // for is worth none of the cores and I/O that load
+                        // needs, so it waits. A title thread waiting for this
+                        // very pipeline has raised us ([`boost_on_pop`]) or
+                        // asked for it, and then it is made at once.
+                        park_while_loading(mark, &p);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -2819,6 +2827,52 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// Parks the worker a moment before it makes `p`, while the title has a
+/// frame in flight this long ([`LOAD_FRAME`]): a world being loaded reads
+/// hundreds of megabytes and takes its own page faults, and pipelines nobody
+/// waits for ([`Pending::asked`] unset, no waiter's raise) take the cores and
+/// the I/O that load needs. Returns at once when no frame is in flight, when
+/// the frame is a frame, when a title thread waits for `p`, or once it has
+/// parked [`gate_ms`] for this one.
+fn park_while_loading(mark: &AtomicU8, p: &Pending) {
+    let limit = Duration::from_millis(gate_ms());
+    if limit.is_zero() {
+        return;
+    }
+    const STEP: Duration = Duration::from_millis(8);
+    let mut parked = Duration::ZERO;
+    while parked < limit {
+        // Asked for, or this worker raised for it: the title's own frame is
+        // what waits now, and no load of its own is worth that.
+        if p.asked.load(Ordering::SeqCst) != u64::MAX || mark.load(Ordering::SeqCst) == BOOST_RAISED {
+            return;
+        }
+        if crate::hitch::frame_in_flight().is_none_or(|in_flight| in_flight < LOAD_FRAME) {
+            return;
+        }
+        std::thread::sleep(STEP);
+        parked += STEP;
+    }
+}
+
+/// A frame in flight this long is a load, not a frame: the title's own frame
+/// lasts 33 ms at 30 fps, and a second and a half ones are its world loads.
+const LOAD_FRAME: Duration = Duration::from_millis(250);
+
+/// The longest a worker parks for one pipeline while the title loads
+/// (`SHADEX_PIPELINE_LOAD_GATE`, in ms; 200 when unset; 0: never).
+fn gate_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| parse_gate_ms(std::env::var("SHADEX_PIPELINE_LOAD_GATE").ok().as_deref()))
+}
+
+fn parse_gate_ms(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(ms) => ms,
+        None => 200,
+    }
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -3735,6 +3789,19 @@ mod tests {
         assert!(!parse_raise_in_hold(Some("")));
         assert!(!parse_raise_in_hold(Some("other")));
         assert!(!raised_now(true, parse_raise_in_hold(None)));
+    }
+
+    #[test]
+    fn the_load_gate_parses_a_number_of_milliseconds_and_defaults_to_200() {
+        assert_eq!(parse_gate_ms(Some("0")), 0);
+        assert_eq!(parse_gate_ms(Some(" 400 ")), 400);
+        // Literal, not `.is_zero()`, so a default that parks nothing fails.
+        assert_eq!(parse_gate_ms(None), 200);
+        // Anything that is not a number keeps the default rather than parking
+        // never, which would silently undo the gate.
+        assert_eq!(parse_gate_ms(Some("soon")), 200);
+        assert_eq!(parse_gate_ms(Some("-5")), 200);
+        assert_eq!(parse_gate_ms(Some("")), 200);
     }
 
     #[test]

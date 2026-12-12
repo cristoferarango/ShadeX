@@ -270,14 +270,41 @@ impl Machine {
     }
 }
 
-/// The thread of the present now running, and when it presented last: when a
-/// frame goes long the stall observer asks what that thread waits on
-/// ([`waits_on`]), which is the one thing its own processor time cannot say.
-static PRESENTING: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+/// The thread of the present now running, and when it presented, as
+/// milliseconds from [`EPOCH`]: read without a lock by the stall observer and
+/// by the pipeline workers, which park while a frame is long in flight
+/// ([`frame_in_flight`]). Both are stored in turn, the time first.
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static PRESENT_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PRESENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marks `now` as the present of this thread.
+fn presented_at(thread: u32, now: Instant) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let epoch = *EPOCH.get_or_init(|| now);
+    let ms = u64::try_from(now.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX);
+    PRESENT_MS.store(ms, SeqCst);
+    PRESENT_THREAD.store(thread, SeqCst);
+}
 
 /// The thread of the last present and when, if one has been presented.
 pub(crate) fn presenting() -> Option<(u32, Instant)> {
-    PRESENTING.lock().ok().and_then(|held| *held)
+    use std::sync::atomic::Ordering::SeqCst;
+    let thread = PRESENT_THREAD.load(SeqCst);
+    if thread == 0 {
+        return None;
+    }
+    let epoch = *EPOCH.get()?;
+    let at = epoch + std::time::Duration::from_millis(PRESENT_MS.load(SeqCst));
+    Some((thread, at))
+}
+
+/// How long the frame now running has been running, as last marked: the
+/// title loading a world keeps one frame in flight for a second or more
+/// while it reads, and a pipeline nobody waits for is worth no core of it.
+pub(crate) fn frame_in_flight() -> Option<std::time::Duration> {
+    let (_, at) = presenting()?;
+    Some(at.elapsed())
 }
 
 /// What `thread` waits on, from the system's own wait chain: the lock or
@@ -602,6 +629,10 @@ static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 /// A frame was presented at `now`: says the line if it came too long after
 /// the present before it.
 pub(crate) fn present(now: Instant) {
+    // Marked whether or not the hitches are said: the stall observer's
+    // wait chain and the pipeline workers' gate both read it.
+    let thread = current_thread();
+    presented_at(thread, now);
     let threshold = threshold_ms();
     if threshold <= 0.0 {
         return;
@@ -610,10 +641,6 @@ pub(crate) fn present(now: Instant) {
     // Cheap, and three calls that stay in the kernel: what the machine spent
     // on the frame is what tells a title busy from one not running at all.
     let machine = Machine::now();
-    let thread = current_thread();
-    if let Ok(mut held) = PRESENTING.lock() {
-        *held = Some((thread, now));
-    }
     // Held across the line: a second presenter (one is the rule) waits, and
     // the frame that waits is measured from the same present as before.
     let Ok(mut guard) = WATCH.lock() else { return };
