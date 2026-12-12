@@ -207,7 +207,7 @@ impl Pending {
         // released pipeline is made again from its blob at its first draw, in
         // milliseconds, so the guard costs a little of the title's thread and
         // not a fault.
-        let always_keep = compute || self_kept_by_choice(commit_low);
+        let always_keep = compute || kept_by_choice(commit_low);
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -679,7 +679,7 @@ pub(crate) fn resident_graphics() -> u64 {
 /// The guard is said once, so a run whose pipelines were expected to stay is
 /// not taken for one that lost them: what is released is made again from its
 /// blob at its first draw.
-fn self_kept_by_choice(commit_low: bool) -> bool {
+fn kept_by_choice(commit_low: bool) -> bool {
     let keep = kept_under_commit_guard(keep_graphics_pipelines(), commit_low);
     if keep_graphics_pipelines() && !keep {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
