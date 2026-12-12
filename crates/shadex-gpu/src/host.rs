@@ -2364,9 +2364,19 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
 }
 
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
+///
+/// The share is how much of the frame at least one of our queues had
+/// something of ours queued: a card at its limit and a card fed just in time
+/// by a processor at its limit both read near 100, so the words say which
+/// count it is rather than "busy", and the frame line's "on the GPU" and
+/// "preparing" figures, with the title's calls through the layer, tell the
+/// two apart.
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
-        Some(busy) => format!("the card about {busy:.0}% busy"),
+        Some(busy) => format!(
+            "about {busy:.0}% of the frame had something of ours queued for the card (near 100 both at the card's \
+             limit and when the processor feeds it just in time)"
+        ),
         None => "the card's busy share unknown (no card clock)".to_owned(),
     }
 }
@@ -16100,10 +16110,25 @@ impl Meter {
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 std::mem::take(&mut self.headline).figures();
+            // Our share of the title's own frame: the time its threads spent
+            // inside the recording calls, against the frame's whole. The rest
+            // of the frame is the title's code, so a frame that misses the
+            // tick with this share small is the title's own work and one with
+            // it large is ours to make cheaper.
+            let ours = crate::list::call_cost(line_frames);
+            let ours = match ours {
+                Some((ms_a_frame, calls)) => format!(
+                    ", the title's calls through the layer {ms_a_frame:.1} ms a frame in {calls:.0} calls ({:.0}% of the \
+                     frame, {:.2} us each)",
+                    if ms > 0.0 { 100.0 * ms_a_frame / ms } else { 0.0 },
+                    if calls > 0.0 { 1e3 * ms_a_frame / calls } else { 0.0 },
+                ),
+                None => String::new(),
+            };
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}{ours}",
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
@@ -16634,15 +16659,22 @@ mod meter_tests {
         }
         let tail = " indirect executions; the card's busy share unknown (no card clock)";
         for frame in unknown {
-            assert!(frame.ends_with(tail), "{lines:#?}");
+            // `contains`: a parallel test may have timed recording calls,
+            // whose figures the line then carries after the busy share.
+            assert!(frame.contains(tail), "{lines:#?}");
         }
-        let tail = " indirect executions; the card about 75% busy";
-        assert!(counted.ends_with(tail), "{counted}");
+        let tail = " indirect executions; about 75% of the frame had something of ours queued for the card (near 100 \
+                    both at the card's limit and when the processor feeds it just in time)";
+        assert!(counted.contains(tail), "{counted}");
     }
 
     #[test]
     fn the_busy_share_is_said_unknown_without_the_cards_clock() {
-        assert_eq!(busy_text(Some(96.6)), "the card about 97% busy");
+        assert_eq!(
+            busy_text(Some(96.6)),
+            "about 97% of the frame had something of ours queued for the card (near 100 both at the card's limit and \
+             when the processor feeds it just in time)"
+        );
         assert_eq!(
             busy_text(None),
             "the card's busy share unknown (no card clock)"

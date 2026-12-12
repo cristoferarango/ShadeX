@@ -166,6 +166,45 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// Nanoseconds the title's own threads spent inside the layer's recording
+/// calls ([`with_state`]) since the last frame line, and the calls they
+/// made: one call in [`CALL_SAMPLE`] is timed and the total scaled, which
+/// costs a clock read every [`CALL_SAMPLE`]th call rather than two on every
+/// one of the thousands a frame makes. What the frame line reports as the
+/// layer's share of the title's frame ([`call_cost`]); the rest of the frame
+/// is the title's own code.
+static CALL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The calls the title makes a frame, one in this many timed.
+const CALL_SAMPLE: u32 = 16;
+
+thread_local! {
+    /// This thread's calls since the last one timed, to spread the sample
+    /// over threads without a shared counter's traffic.
+    static CALL_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the recording calls are timed (`SHADEX_RECORD_TIMES=0` turns it
+/// off; on when unset): the split of the title's frame the frame line
+/// reports is the only way to tell the layer's cost from the title's.
+fn record_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("SHADEX_RECORD_TIMES") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | ""),
+        Err(_) => true,
+    })
+}
+
+/// Milliseconds a frame the title's threads spent in our recording calls,
+/// and how many calls a frame that was, since the last ask.
+pub(crate) fn call_cost(frames: f64) -> Option<(f64, f64)> {
+    let ns = CALL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+    let calls = CALLS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+    let frames = frames.max(1.0);
+    (calls > 0.0).then(|| (ns / 1e6 / frames, calls / frames))
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state dirty unless `reset` is skipping
 /// a redundant clear on a recycled spare.
@@ -178,6 +217,14 @@ fn with_state_raw(
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // One call in `CALL_SAMPLE` is timed (`record_times`): the frame line's
+    // share of the title's frame that is ours.
+    let timing = record_times() && CALL_TICK.with(|tick| {
+        let n = tick.get().wrapping_add(1);
+        tick.set(n);
+        n % CALL_SAMPLE == 0
+    });
+    let timed = timing.then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,6 +232,10 @@ fn with_state_raw(
         guard.mark_used();
     }
     f(list, &mut guard);
+    if let Some(timed) = timed {
+        CALL_NS.fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        CALLS.fetch_add(u64::from(CALL_SAMPLE), std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
