@@ -1,10 +1,17 @@
 //! Where the process's threads spend the processor, by sampling
-//! (`SHADEX_CPU_SAMPLE`, off). Every [`WINDOW`] at info: the busiest threads
-//! by processor time, and for each the share of its samples whose
-//! instruction pointer lay in the title's image, in shadex, in the graphics
-//! driver, in D3D12 or in the system, with the heaviest functions (shadex's
-//! and the system's by name, the title's by its function's start in the
-//! image, from the image's exception table).
+//! (`SHADEX_CPU_SAMPLE`, on unless set to an off word). Every [`WINDOW`] at
+//! info, then a rest of [`REST`]: the process's processor time split by the
+//! image the samples lay in (the title's, shadex's, the driver's, D3D12's,
+//! the system's, other), then the busiest threads by processor time, and for
+//! each the share of its samples whose instruction pointer lay in each of
+//! those, with the heaviest functions (shadex's and the system's by name, the
+//! title's by its function's start in the image, from the image's exception
+//! table).
+//!
+//! The process's split is the line that answers a frame that misses its
+//! tick: the share of the whole in shadex is what the layer costs the
+//! title's own threads, against the title's code that no setting of ours
+//! moves.
 //!
 //! A sample suspends a thread for its context alone: nothing between the
 //! suspend and the resume takes a lock or allocates, since the suspended
@@ -39,11 +46,23 @@ const SAMPLED: usize = 10;
 /// Threads in a report, and functions shown for each.
 const SHOWN: usize = 8;
 const FUNCTIONS: usize = 6;
+/// The sampler rests this long after each window: the windows cost the
+/// threads they watch their suspend and resume, and the whole run does not
+/// need them that often.
+const REST: Duration = Duration::from_secs(10);
 
-/// Starts the sampler's thread when `SHADEX_CPU_SAMPLE` is on; after the
+/// Starts the sampler's thread unless `SHADEX_CPU_SAMPLE` says no; after the
 /// title's image is recorded.
+///
+/// On when the variable is unset: a frame that misses its tick is either the
+/// title's own work or the layer's, and no other line of the log tells the
+/// two apart. It costs a suspend and a resume a thread every [`PERIOD`], and
+/// rests [`REST`] after each window, so a thread it watches is held for
+/// about a sixth of the run's time.
 pub fn start() {
-    if !shadex_core::switch::on("SHADEX_CPU_SAMPLE") {
+    if std::env::var("SHADEX_CPU_SAMPLE").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "")
+    }) {
         return;
     }
     if let Err(e) = std::thread::Builder::new().name("shadex cpu sampler".into()).spawn(run) {
@@ -103,6 +122,7 @@ fn run() {
             t.samples.clear();
             t.taken = 0;
         }
+        std::thread::sleep(REST);
     }
 }
 
@@ -491,6 +511,53 @@ fn report(threads: &HashMap<u32, Thread>, wall: Duration, places: &mut Places) {
     let mut busiest: Vec<&Thread> = threads.values().collect();
     busiest.sort_unstable_by(|a, b| b.used.cmp(&a.used));
     let mut lines = Vec::new();
+    // Where the process's processor time went, by the image the samples of
+    // each thread lay in: the question a frame that misses its tick asks.
+    // A thread's processor time is spread over the kinds its samples fell
+    // in, so a thread busy in the title's code counts as the title's and one
+    // busy in ours as ours, however the threads are named.
+    let mut kinds_cpu: HashMap<Kind, f64> = HashMap::new();
+    for t in threads.values() {
+        if t.taken == 0 {
+            continue;
+        }
+        let mut kinds: HashMap<Kind, u32> = HashMap::new();
+        for (&rip, &n) in &t.samples {
+            *kinds.entry(places.kind(rip)).or_default() += n;
+        }
+        for (kind, n) in kinds {
+            *kinds_cpu.entry(kind).or_default() += t.used as f64 * f64::from(n) / f64::from(t.taken);
+        }
+    }
+    let by_image: Vec<String> = Kind::ALL
+        .iter()
+        .filter_map(|k| {
+            let spent = kinds_cpu.get(k)?;
+            (total > 0).then(|| format!("{} {:.0}%", k.word(), 100.0 * spent / total as f64))
+        })
+        .collect();
+    // The places that took the most of the whole process's processor time,
+    // weighted as the images above: one line to read when a frame misses its
+    // tick and the image split alone does not say which code.
+    let mut hottest: HashMap<String, f64> = HashMap::new();
+    for t in threads.values() {
+        if t.taken == 0 {
+            continue;
+        }
+        for (&rip, &n) in &t.samples {
+            let spent = t.used as f64 * f64::from(n) / f64::from(t.taken);
+            *hottest.entry(places.function(rip)).or_default() += spent;
+        }
+    }
+    let mut hottest: Vec<(String, f64)> = hottest.into_iter().filter(|(place, _)| !place.contains("NtWait")).collect();
+    hottest.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let hottest: Vec<String> = hottest
+        .iter()
+        .take(FUNCTIONS + 2)
+        .map(|(place, spent)| {
+            format!("{place} {:.0}%", if total > 0 { 100.0 * spent / total as f64 } else { 0.0 })
+        })
+        .collect();
     for t in busiest.iter().take(SHOWN) {
         let cpu = 100.0 * t.used as f64 / wall_100ns;
         if t.taken == 0 {
@@ -521,10 +588,14 @@ fn report(threads: &HashMap<u32, Thread>, wall: Duration, places: &mut Places) {
         ));
     }
     tracing::info!(
-        "cpu (SHADEX_CPU_SAMPLE) over {:.1} s: the process {:.0}% of a core in {} threads; the busiest, as their share of a core: {}",
+        "cpu (SHADEX_CPU_SAMPLE) over {:.1} s: the process {:.0}% of a core in {} threads, its processor time by the \
+         image the samples lay in: {}; the places that took the most of it: {}; the busiest, as their share of a \
+         core: {}",
         wall.as_secs_f64(),
         100.0 * total as f64 / wall_100ns,
         threads.len(),
+        by_image.join(", "),
+        hottest.join(", "),
         lines.join("; ")
     );
 }

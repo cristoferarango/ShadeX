@@ -841,8 +841,8 @@ fn line(
         parts.push(format!(
             "the thread that presents (id {thread}) used {mine:.1} ms of the processor in that frame ({user:.1} ms \
              of it in the title's code, {kernel:.1} ms with the kernel's: paging, the driver, the disk), every thread \
-             of ours together {all:.1} ms ({:.1} cores kept busy), the process read {:.1} MB and wrote {:.1} MB and \
-             took {} faults — {verdict}",
+             of the process together {all:.1} ms ({:.1} cores kept busy: the title's own and ours), the process read \
+             {:.1} MB and wrote {:.1} MB and took {} faults — {verdict}",
             all / took.max(0.001),
             m.read as f64 / 1e6,
             m.write as f64 / 1e6,

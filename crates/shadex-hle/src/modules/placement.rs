@@ -311,7 +311,7 @@ fn chosen() -> Option<usize> {
 }
 
 /// Whose a bound thread is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Side {
     Title,
     Layer,
@@ -322,8 +322,26 @@ enum Side {
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Title threads bound per processor of the bound set.
+///
+/// The console runs its fourteen hardware threads on seven cores, two a
+/// processor, so two is where a title built for it sits. A title that starts
+/// far more threads than that sizes its pool by the host's processors (it is
+/// told the host's, not the console's), and bound to the better cores alone
+/// every thread past that room waits in the scheduler's queue behind the
+/// others: the frame's own work stretches out on a machine whose other
+/// processors sit idle. Past the room, a title thread is left to run on all
+/// of the process's processors, where the host's own scheduler places it.
+const TITLE_THREADS_PER_PROCESSOR: u64 = 2;
+
+/// Whether the bound set ran out of room for the title's threads (said once).
+static CROWDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    if side == Side::Title && !room_for_title(mask) {
+        return;
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -335,6 +353,28 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Whether the bound set has room for one more of the title's threads, and
+/// the line that says so the first time it does not.
+fn room_for_title(mask: usize) -> bool {
+    let room = TITLE_THREADS_PER_PROCESSOR * u64::from(mask.count_ones());
+    let bound = BOUND_THREADS[Side::Title as usize].load(Relaxed);
+    if bound < room {
+        return true;
+    }
+    if !CROWDED.swap(true, Relaxed) {
+        tracing::info!(
+            threads = bound,
+            room,
+            bound = listed(mask as u64),
+            "thread placement: the title has more threads than the better cores have room for ({bound} bound, room \
+             for {room}); the rest of its threads run on all of the process's processors, so its own pool spreads \
+             over the host instead of queueing on the better cores (SHADEX_CORES=free binds none of them, \
+             SHADEX_CORES=title passes the console's masks on)"
+        );
+    }
+    false
 }
 
 fn current_thread() -> *mut c_void {
