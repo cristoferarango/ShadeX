@@ -1007,8 +1007,10 @@ impl Late {
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        // Drain must not block on Bytes::Reading (texture thread owns that read).
+        // Waiting here hitch'd the submit path (20→15 dips); leave for next drain.
+        if by_drain && matches!(*state, Bytes::Reading) {
+            return;
         }
         if !matches!(*state, Bytes::Waiting) {
             return;

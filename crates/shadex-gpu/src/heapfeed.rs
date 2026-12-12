@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -477,9 +477,10 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
     writes.drain(..first_unflushed);
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement queues its copy under
+/// it (and, for small writes or with the heap check, takes its bytes there
+/// too). With [`outside_lock`], large ranges only cut staging and push
+/// [`Queued`] under the lock; title bytes are copied after it is dropped.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -601,17 +602,116 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+///
+/// With [`outside_lock`], large announcements call this after releasing the
+/// feed lock; [`writers_done`] waits until those copies finish before send.
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only by
+    // this thread for this pending range (under the feed lock, or after it
+    // when [`outside_lock`] defers the copy).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
+}
+
+/// A large range queued under the feed lock whose bytes are copied after the
+/// lock is released ([`outside_lock`]).
+struct Pending {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+    writer: &'static AtomicUsize,
+}
+
+impl Pending {
+    fn take(self) {
+        take(self.src, self.dst, self.len);
+        self.writer.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Whether large announcements copy title bytes with the feed lock released:
+/// `SHADEX_OPT_FEED_UNLOCKED`, on by default; set `=0` to take under the lock.
+/// `SHADEX_HEAP_CHECK=1` still forces the locked path in [`written`].
+fn outside_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("SHADEX_OPT_FEED_UNLOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!(
+                "the fed graphics heap: bytes taken under the feed's lock (SHADEX_OPT_FEED_UNLOCKED=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether this announcement defers large `take`s past the feed lock.
+fn unlocked_copies() -> bool {
+    if !outside_lock() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    true
+}
+
+/// The queue's generation: moved on by each submission that takes the queue.
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+/// Writers still taking bytes, by the parity of their generation.
+static WRITING: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+fn next_generation() -> usize {
+    GENERATION.fetch_add(1, Ordering::Relaxed) & 1
+}
+
+/// With the feed lock released: waits until every writer of `generation` has
+/// finished copying its bytes into upload memory.
+fn writers_done(generation: usize) {
+    let mut spins = 0u32;
+    let mut since = None;
+    while WRITING[generation].load(Ordering::Acquire) != 0 {
+        spins = spins.saturating_add(1);
+        // Do not burn a core waiting on title→upload copies: brief spin,
+        // then yield, then a short sleep so the submitter parks.
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else if spins < 256 {
+            since.get_or_insert_with(std::time::Instant::now);
+            std::thread::yield_now();
+        } else {
+            since.get_or_insert_with(std::time::Instant::now);
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+    if let Some(since) = since {
+        waited_long(since.elapsed());
+    }
+}
+
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn waited_long(waited: std::time::Duration) {
+    if waited < LONG_WAIT {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            waited_ms = waited.as_secs_f64() * 1e3,
+            "the fed graphics heap: a submission waited for ShadeX title threads still copying (said once; \
+             SHADEX_OPT_FEED_UNLOCKED=0 takes the bytes under the lock instead, with no wait)"
+        );
+    });
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
@@ -791,7 +891,22 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    ///
+    /// When `unlocked` and the range is large, staging is cut and the copy
+    /// queued under the lock but the title bytes are deferred into `deferred`
+    /// for [`Pending::take`] after the caller drops the feed lock. Small
+    /// writes and the heap check still take under the lock. Returns whether
+    /// a deferred take was recorded.
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        unlocked: bool,
+        deferred: &mut Option<Pending>,
+    ) -> Result<bool, Want> {
+        *deferred = None;
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
@@ -817,7 +932,7 @@ impl Feed {
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
-            return Ok(());
+            return Ok(false);
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
@@ -848,11 +963,23 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            return Ok(false);
+        }
+        if unlocked {
+            let generation = GENERATION.load(Ordering::Relaxed) & 1;
+            WRITING[generation].fetch_add(1, Ordering::AcqRel);
+            *deferred = Some(Pending {
+                src: from,
+                dst: data,
+                len: byte_len,
+                writer: &WRITING[generation],
+            });
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            return Ok(true);
         }
         take(from, data, byte_len);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -886,7 +1013,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        // Initial fill takes under the lock: RANGE must not publish until the
+        // card buffer's first upload holds the heap's bytes.
+        let mut deferred = None;
+        if let Err(want) = feed.queue(start, start, end, &mut made, false, &mut deferred) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -904,6 +1034,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 }
             }
         }
+        debug_assert!(deferred.is_none(), "fill must take the first upload under the feed lock");
+        let _ = deferred;
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
@@ -1078,9 +1210,12 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. With [`outside_lock`] (default),
+/// large ranges cut staging and queue under the lock, then copy title bytes
+/// after it is dropped; small writes still snapshot under the lock. A later
+/// copy of the same bytes still holds later bytes: deferred takes finish
+/// before the next lock section resumes the same announcement, and
+/// [`writers_done`] runs before send.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -1091,6 +1226,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let unlocked = unlocked_copies();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1098,6 +1234,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        // Larger batch = fewer feed-lock re-entries on multi-piece announcements
+        // (cards_own cuts). Full 8-shard path stays out until CopyRef is sharded.
+        let mut deferred: [Option<Pending>; 8] = [const { None }; 8];
+        let mut deferred_n = 0;
         let mut feed = feed();
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
@@ -1110,12 +1250,21 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // When the deferred batch is full, resume from this title address.
+        let mut resume: Option<usize> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                if unlocked && deferred_n == deferred.len() {
+                    resume = Some(a);
+                    break;
+                }
+                match feed.queue(start, a, b, &mut made, unlocked, &mut deferred[deferred_n]) {
+                    Ok(did_defer) => {
+                        if did_defer {
+                            deferred_n += 1;
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -1132,7 +1281,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             }
             // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+            let passed = resume.or_else(|| wanted.as_ref().map(|w| w.1)).unwrap_or(to) - from;
             if kept < passed {
                 if !refused {
                     count(REFUSED, 1);
@@ -1143,8 +1292,17 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        for p in deferred.iter_mut().take(deferred_n) {
+            if let Some(p) = p.take() {
+                p.take();
+            }
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
+        if let Some(a) = resume {
+            at = a;
+            continue;
+        }
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -2219,13 +2377,18 @@ fn take_queued_pieces<T>(
 
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
+/// Waits for any in-flight deferred large writers before returning so copies
+/// are not submitted before their [`Pending::take`] finishes.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
-    let (mut guard, held) = loop {
+    let (mut guard, held, generation) = loop {
         let mut guard = feed();
         let held = std::time::Instant::now();
         let Err(want) = guard.flush_pending(&mut made) else {
-            break (guard, held);
+            // Flip generation under the lock so new deferred writers land in
+            // the other slot; wait for this generation after releasing.
+            let generation = next_generation();
+            break (guard, held, generation);
         };
         drop(guard);
         count(HELD_US, held.elapsed().as_micros() as u64);
@@ -2246,7 +2409,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
         }
-        break (guard, held);
+        let generation = next_generation();
+        break (guard, held, generation);
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     let out = if guard.queued.is_empty() {
@@ -2259,6 +2423,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
+    writers_done(generation);
     out
 }
 
