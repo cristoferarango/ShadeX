@@ -156,6 +156,10 @@ struct Costs {
     pipeline_wait_us: u64,
     reclaims: u64,
     reclaim_us: u64,
+    /// Calls of `crate::host::prefetch` the system took, and the bytes they
+    /// named (cold title memory brought in ahead of the copies).
+    prefetched_calls: u64,
+    prefetched_bytes: u64,
     /// Microseconds of ours in each [`phase`] of a present.
     layer_us: u64,
     generated_us: u64,
@@ -179,6 +183,8 @@ impl Costs {
             pipeline_wait_us: crate::pipeline::waited_us(),
             reclaims: crate::cardmem::reclaims(),
             reclaim_us: crate::cardmem::reclaim_us(),
+            prefetched_calls: crate::host::prefetched()[0],
+            prefetched_bytes: crate::host::prefetched()[1],
             layer_us: p[LAYER],
             generated_us: p[GENERATED],
             present_us: p[PRESENT],
@@ -197,6 +203,8 @@ impl Costs {
             pipeline_wait_us: self.pipeline_wait_us.saturating_sub(before.pipeline_wait_us),
             reclaims: self.reclaims.saturating_sub(before.reclaims),
             reclaim_us: self.reclaim_us.saturating_sub(before.reclaim_us),
+            prefetched_calls: self.prefetched_calls.saturating_sub(before.prefetched_calls),
+            prefetched_bytes: self.prefetched_bytes.saturating_sub(before.prefetched_bytes),
             layer_us: self.layer_us.saturating_sub(before.layer_us),
             generated_us: self.generated_us.saturating_sub(before.generated_us),
             present_us: self.present_us.saturating_sub(before.present_us),
@@ -852,7 +860,8 @@ fn line(
         ms(c.present_us),
     ));
     parts.push(format!(
-        "the title's own memory copied {:.1} ms in {:.1} MB, refreshed {} times; copying back {:.1} ms in {:.1} MB",
+        "the title's own memory copied {:.1} ms in {:.1} MB, refreshed {} times; copying back {:.1} ms in {:.1} MB; \
+         cold ranges named ahead {} times, {:.1} MB",
         c.copy_ns as f64 / 1e6,
         c.copy_bytes as f64 / 1e6,
         {
@@ -864,6 +873,8 @@ fn line(
         },
         ms(c.back_us),
         c.back_bytes as f64 / 1e6,
+        c.prefetched_calls,
+        c.prefetched_bytes as f64 / 1e6,
     ));
     #[cfg(feature = "diagnostics")]
     {

@@ -38,7 +38,7 @@ if (Test-Path -LiteralPath $srcReplace) {
 
 $buildTxt = Join-Path $PlayRoot 'BUILD.txt'
 @(
-    'ShadeX v1.0.1 - Windows NVIDIA'
+    'ShadeX v1.0.10 - Windows NVIDIA'
     'Official builds: https://github.com/cristoferarango/ShadeX'
     'Play with series-x-pc.cmd. Saves stay in data\.'
     'Profile: 4K (3840x2160) + DLSS Quality scale, frame_rate 30, FG 2x (~60).'

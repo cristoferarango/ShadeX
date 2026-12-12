@@ -3252,6 +3252,13 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // A wide span: its pages may be cold (trimmed out, or a data file's
+        // never read), and the copies below take the fault a page inside
+        // the frame. Named once for the span first, the system brings them
+        // in ahead of us. A hint only (see `crate::host::prefetch`).
+        if to > from {
+            crate::host::prefetch(from, to - from);
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();

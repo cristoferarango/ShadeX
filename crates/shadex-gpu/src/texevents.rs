@@ -1340,6 +1340,12 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
+        // The texture's pages, named once for the whole range before its
+        // runs are read: cold (a data file's, or trimmed out of the working
+        // set) they cost a fault a page, inside the frame, and the frame
+        // line charges the title's own submission call for it. A hint only
+        // (see `crate::host::prefetch`).
+        crate::host::prefetch(address as usize, size);
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {

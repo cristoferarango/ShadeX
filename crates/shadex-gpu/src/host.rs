@@ -14410,6 +14410,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    // Read into memory of ours: a wide copy of title memory the frame is
+    // about to need. Its pages may be cold (trimmed, or a data file's not
+    // read yet), and read one at a time they cost a fault apiece inside the
+    // frame: named first, the system brings them in in bulk (see
+    // [`prefetch`]). Nothing of the copy below changes.
+    if !title_dst {
+        prefetch(src as usize, len);
+    }
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, len);
     #[cfg(feature = "diagnostics")]
@@ -14459,6 +14467,108 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// Since the start: [`prefetch`] calls that the system took, and the bytes
+/// they named.
+static PREFETCHED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`PREFETCHED`], taken.
+pub(crate) fn prefetched() -> [u64; 2] {
+    [
+        PREFETCHED[0].load(Ordering::Relaxed),
+        PREFETCHED[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// The least a range is worth a hint for, and the most one call names.
+const PREFETCH_LEAST: usize = 1 << 20;
+const PREFETCH_MOST: usize = 64 << 20;
+
+/// Hints the system to bring `[address, address + len)` into memory before
+/// it is read. A hint only: it changes no byte, and a hint the system
+/// refuses leaves the reads exactly as they were.
+///
+/// Title memory is cold where the system trimmed it out of the process'
+/// working set, or where it is a data file's page never read: read then,
+/// a cold page costs a fault apiece, taken one at a time inside the
+/// frame. A world frame's uploads of a couple of hundred MB ran at
+/// 200-300 MB/s that way, and the frame line charged the title's own
+/// submission call 200-700 ms ("preparing submissions"). Named here
+/// first, the system issues the reads ahead and the copies that follow
+/// find the pages in memory instead of waiting for the disk a page at a
+/// time.
+pub(crate) fn prefetch(address: usize, len: usize) {
+    if len < PREFETCH_LEAST || address == 0 {
+        return;
+    }
+    let end = address.saturating_add(len);
+    // A range named a moment ago is in memory already (or on its way): the
+    // walk below is not worth taking again for it.
+    {
+        const KEPT: usize = 32;
+        const AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+        static RECENT: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>> =
+            std::sync::Mutex::new(Vec::new());
+        let now = std::time::Instant::now();
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|&(_, _, at)| now.saturating_duration_since(at) < AGAIN);
+        if recent.iter().any(|&(lo, hi, _)| lo <= address && end <= hi) {
+            return;
+        }
+        if recent.len() >= KEPT {
+            recent.remove(0);
+        }
+        recent.push((address, end, now));
+    }
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PrefetchVirtualMemory,
+        VirtualQuery, WIN32_MEMORY_RANGE_ENTRY,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut at = address;
+    let mut taken = 0u64;
+    while at < end {
+        let n = (end - at).min(PREFETCH_MOST);
+        let entry = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: at as *mut _,
+            NumberOfBytes: n,
+        };
+        // SAFETY: our own process and a range of it: the call reads the
+        // entry and asks the system for those pages.
+        if unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) } != 0 {
+            taken += n as u64;
+            at += n;
+            continue;
+        }
+        // Refused as a whole (a page of it not committed, or a guard page
+        // in it): the committed regions of it, one at a time. The walk is
+        // taken only when the one call above did not take.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if size != size_of_val(&info) {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let step = region_end.saturating_sub(at).min(end - at).max(1);
+        let guard = info.Protect & PAGE_GUARD != 0;
+        if info.State == MEM_COMMIT && info.Protect != PAGE_NOACCESS && !guard {
+            let entry = WIN32_MEMORY_RANGE_ENTRY {
+                VirtualAddress: at as *mut _,
+                NumberOfBytes: step,
+            };
+            // SAFETY: as above.
+            if unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) } != 0 {
+                taken += step as u64;
+            }
+        }
+        at = at.saturating_add(step);
+    }
+    if taken > 0 {
+        PREFETCHED[0].fetch_add(1, Ordering::Relaxed);
+        PREFETCHED[1].fetch_add(taken, Ordering::Relaxed);
+    }
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -14519,13 +14629,48 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
-    // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
-    // that fails), zeros for what cannot be read.
-    for_pieces(src as usize, len, 64 << 10, |at, n| {
-        let to = dst.wrapping_add(at - src as usize);
-        if !read_to(at as *const u8, to, n, in_place) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    // Something is unmapped: by memory region. A region that is not there
+    // (or is a guard page, which a read would take off) reads as zeros with
+    // no kernel call at all, where a failing 4 KiB read apiece cost a world
+    // frame's copies of hundreds of MB their hundreds of milliseconds; a
+    // region that is there reads 64 KiB at a time, and only a piece that
+    // read fails is walked a page at a time.
+    let base = src as usize;
+    let mut offset = 0;
+    while offset < len {
+        let at = base.wrapping_add(offset);
+        let remaining = len - offset;
+        // SAFETY: the query inspects an address and fills a local structure.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        let known = size == size_of_val(&info);
+        let (mut n, absent) = if known {
+            let step = (info.BaseAddress as usize)
+                .saturating_add(info.RegionSize)
+                .saturating_sub(at)
+                .min(remaining)
+                .max(1);
+            let guard = info.Protect & PAGE_GUARD != 0;
+            let absent = info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS || guard;
+            (step, absent)
+        } else {
+            (remaining, false)
+        };
+        if !absent {
+            n = n.min(64 << 10);
+        }
+        let to = dst.wrapping_add(offset);
+        if absent {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+            // SAFETY: inside the destination, which is mapped.
+            unsafe { to.write_bytes(0, n) };
+        } else if !read_to(at as *const u8, to, n, in_place) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
+                let to = dst.wrapping_add(at - base);
                 if !read_to(at as *const u8, to, n, in_place) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
@@ -14534,7 +14679,8 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
                 }
             });
         }
-    });
+        offset += n;
+    }
 }
 
 /// The flights in `line`, oldest first.
@@ -21213,5 +21359,47 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod copy_over_a_hole_tests {
+    use super::copy_mapped;
+
+    /// Title memory with a page taken out of it reads as zeros where the
+    /// page was and as its bytes everywhere else: the copies that bring the
+    /// host's pictures up to date charge the frame for every page they
+    /// touch, so the ones that are not there must cost nothing.
+    #[test]
+    fn a_copy_over_a_hole_reads_the_rest_and_leaves_the_hole_zeroed() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let three = PAGE * 3;
+        // SAFETY: a reservation of three pages of our own, committed.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), three, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!base.is_null(), "the reservation failed");
+        let written: Vec<u8> = (0..three).map(|i| (i % 251) as u8).collect();
+        // SAFETY: three bytes of a reservation of three pages.
+        unsafe { std::ptr::copy_nonoverlapping(written.as_ptr(), base, three) };
+        // SAFETY: the middle page of the same reservation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+
+        let mut out = vec![0xAAu8; three];
+        copy_mapped(out.as_mut_ptr(), base, three, false);
+
+        assert_eq!(&out[..PAGE], &written[..PAGE], "the first page's bytes");
+        assert!(
+            out[PAGE..PAGE * 2].iter().all(|&b| b == 0),
+            "the page that is not there reads as zeros: {:?}",
+            &out[PAGE..PAGE * 2]
+        );
+        assert_eq!(&out[PAGE * 2..], &written[PAGE * 2..], "the last page's bytes");
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

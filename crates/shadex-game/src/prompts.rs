@@ -218,6 +218,30 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        // The keypad's keys, named as they print: a flight control bound to
+        // `NUMADD` shows `+` beside its mouse button, not the pad's picture.
+        0x60..=0x69 => {
+            let at = usize::from(virtual_key - 0x60);
+            DIGITS.get(at..=at)?
+        }
+        0x6A => "*",
+        0x6B => "+",
+        0x6D => "-",
+        0x6E => ".",
+        0x6F => "/",
+        // The OEM keys of the US layout (`;`, `=`, `[`, and the rest), which
+        // the title's controls are bound to in `controls.ini`.
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -924,6 +948,61 @@ pub(crate) enum Refusal {
     NothingDrawn,
 }
 
+/// `SHADEX_PROMPTS_SAY=1`: says what each icon of the movie is drawn as, once
+/// per run, to stderr (the launcher's `play.log.err`): a prompt that kept a
+/// mouse and lost its letter is named here by number and by what it wanted.
+fn say_plans(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    icons: &[(u32, Vec<u16>)],
+    glyphs: &HashMap<char, Glyph>,
+) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let mut lines = Vec::new();
+    SAID.call_once(|| {
+        for &(number, ref shapes) in icons {
+            let Some(controls) = controls(number) else {
+                continue;
+            };
+            let plan = if controls.len() >= 2 {
+                match multi_layout_for(bound, controls) {
+                    Some(layout) => format!("split {:?}", layout.slots()),
+                    None => match mouse_move_for(bound, controls) {
+                        Some(dir) => format!("mouse move {dir:?}"),
+                        None => "split: no layout".to_owned(),
+                    },
+                }
+            } else if let Some(layout) = both_layout_for(bound, controls) {
+                format!("both {:?}", layout.slots())
+            } else if let Some(button) = mouse_button_for(bound, controls) {
+                format!("mouse {button:?} only")
+            } else if let Some(keys) = labels_for(bound, controls) {
+                let missing: String = keys
+                    .iter()
+                    .flat_map(|key| key.chars())
+                    .filter(|c| !glyphs.contains_key(c))
+                    .collect();
+                if missing.is_empty() {
+                    format!("key {keys:?}")
+                } else {
+                    format!("key {keys:?}, no glyph for {missing:?}")
+                }
+            } else {
+                match mouse_move_for(bound, controls) {
+                    Some(dir) => format!("mouse move {dir:?}"),
+                    None => format!("unbound {controls:?}"),
+                }
+            };
+            lines.push(format!(
+                "prompts: icon {number} {controls:?} {} shapes: {plan}",
+                shapes.len()
+            ));
+        }
+        for line in &lines {
+            eprintln!("{line}");
+        }
+    });
+}
+
 /// The icon movie, read: the movie, and each icon that may be drawn anew,
 /// as its number and its shapes back to front. An icon is left out when a
 /// shape of it is drawn elsewhere too, or is not one shape this module
@@ -1037,6 +1116,9 @@ fn key_caps_with_bound(
                 }
             }
         }
+    }
+    if std::env::var("SHADEX_PROMPTS_SAY").is_ok_and(|v| v.trim() != "0") {
+        say_plans(bound, &icons, &glyphs);
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
@@ -2427,6 +2509,33 @@ mod tests {
         let pink = parsed.shape_look(3702).expect("right trigger's third shape");
         assert_eq!(pink.rgba, Some(ACCENT_PINK));
         assert!(pink.low.x > 640, "the mouse's button sits on the right: {pink:?}");
+    }
+
+    #[test]
+    fn a_keypad_or_oem_key_bound_with_a_mouse_button_keeps_its_letter() {
+        use super::mouse_icons::MouseButton;
+        use super::{MultiLayout, SlotInput, both_layout_for, key_label};
+
+        // The flight controls' bindings (`controls.ini`): `NUMADD`,
+        // `NUMSUBTRACT`, `NUM7` and the OEM keys had no label, so a control
+        // bound to one of them and to a mouse button showed the mouse alone.
+        assert_eq!(key_label(0x6B), Some("+"));
+        assert_eq!(key_label(0x6D), Some("-"));
+        assert_eq!(key_label(0x67), Some("7"));
+        assert_eq!(key_label(0x60), Some("0"));
+        assert_eq!(key_label(0xBA), Some(";"));
+        assert_eq!(key_label(0xDB), Some("["));
+        // A key that prints nothing still has no label: no cap to draw.
+        assert_eq!(key_label(0x7C), None);
+
+        let bound = vec![(PadControl::RightTrigger, vec![0x01, 0x6B])]; // LMB + NUMADD
+        assert_eq!(
+            both_layout_for(Some(&bound), &[PadControl::RightTrigger]),
+            Some(MultiLayout::Horizontal2([
+                SlotInput::Key("+"),
+                SlotInput::Mouse(MouseButton::Left),
+            ]))
+        );
     }
 
     #[test]
