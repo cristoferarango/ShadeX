@@ -43,8 +43,22 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
 /// have already shown diminishing returns and can steal time from workers.
 const MAX_WAIT_SPIN_US: u32 = 200;
 
-/// Poll cadence while the title's wait is in its short spin window.
-const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
+/// Poll cadence while the title's wait is in its short spin window: how long
+/// the thread pauses between two asks of the object.
+///
+/// Each ask is a kernel wait (`NtWaitForSingleObject` with no time to wait),
+/// and the pause between them is [`PAUSES_PER_POLL`] `pause` instructions, not
+/// a clock read: a microsecond cadence made one title wait up to fifty kernel
+/// calls and a hundred and fifty clock reads of a title this hot under it (a
+/// title worker spent 44% of a core in `NtWaitForSingleObject` and 15% more in
+/// the layer's own code beside it, with the frame at 22 fps and the card idle
+/// 80% of it). Sixteen microseconds is still far shorter than the scheduler's
+/// own quantum, so the object is seen signaled as promptly as it matters.
+///
+/// `pause` instructions to a poll: about that long on a desktop processor (one
+/// `pause` is tens of cycles, and a few hundred of them are microseconds), and
+/// no clock read between the polls.
+const PAUSES_PER_POLL: u32 = 512;
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
@@ -94,6 +108,10 @@ fn wait_spin_us() -> u32 {
 ///
 /// A finite timeout can be extended by the spin window plus one in-flight poll;
 /// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+///
+/// Between two asks the thread pauses ([`PAUSES_PER_POLL`]) and looks at the
+/// clock once: the ask is what costs, and asking a hundred times a window is
+/// the title's own frame time spent in the kernel.
 #[inline]
 fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
@@ -101,29 +119,16 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
     }
 
     let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
-    let mut first_poll = true;
     loop {
-        if !first_poll && Instant::now() >= deadline {
-            break;
-        }
-        first_poll = false;
-
         let result = wait(0);
         if result != WAIT_TIMEOUT {
             return result;
         }
-
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-
-        let next_poll = now + WAIT_POLL_INTERVAL;
-        while {
-            let now = Instant::now();
-            now < next_poll && now < deadline
-        } {
+        for _ in 0..PAUSES_PER_POLL {
             spin_loop();
+        }
+        if Instant::now() >= deadline {
+            break;
         }
     }
 

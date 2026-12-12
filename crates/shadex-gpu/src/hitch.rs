@@ -646,6 +646,10 @@ struct Watch {
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
+/// [`crate::shadow::copy_us`] at the previous line: what the copying of title
+/// memory took between two lines, in the line's own words.
+static PREPARING_SEEN: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+
 /// A frame was presented at `now`: says the line if it came too long after
 /// the present before it.
 pub(crate) fn present(now: Instant) {
@@ -785,6 +789,32 @@ fn line(
         ms(c.pipeline_wait_us),
         ms(c.prep_us),
     ));
+    {
+        // Of the preparing, what the copying of title memory took, by the way
+        // it was copied (since the previous line, which is the frame that
+        // stalled when the line says one frame).
+        let now = crate::shadow::copy_us();
+        let mut seen = PREPARING_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let was = std::mem::replace(&mut *seen, now);
+        let d: Vec<f64> = now.iter().zip(was).map(|(&a, b)| a.saturating_sub(b) as f64).collect();
+        // Before the first line there is no previous read: the totals are
+        // since the process started, and the line says so.
+        let first = was == [0; 6];
+        if d.iter().any(|&v| v >= 1e3) {
+            parts.push(format!(
+                "{}of the preparing, the reading of the title's memory: {:.1} ms for {} MB of pages the write \
+                 watch named written, {:.1} ms for {} MB copied whole in {} spans (memory that cannot be write-watched, \
+                 so every refresh of it reads all of it), {:.1} ms asking the write watch for those pages",
+                if first { "since the process started, and " } else { "" },
+                ms(d[0] as u64),
+                d[1] / 1e6,
+                ms(d[2] as u64),
+                d[3] / 1e6,
+                d[5],
+                ms(d[4] as u64),
+            ));
+        }
+    }
     if c.submitted_wait_us >= 1_000 {
         // Of the preparing above, this much was not this frame's own work:
         // another thread's submission held the lock across its preparing

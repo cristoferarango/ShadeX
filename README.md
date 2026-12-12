@@ -1,5 +1,9 @@
 # ShadeX
 
+<p align="center">
+  <img src="docs/assets/readme-cover.png" alt="ShadeX — an Xbox-to-PC compatibility platform for Windows" width="100%">
+</p>
+
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 **ShadeX** is an Xbox-to-PC compatibility platform for Windows. It runs compatible Xbox game versions you supply, with proprietary-style shader and host optimizations for stronger performance, cleaner image stability, and a smoother session — including on tighter GPUs.

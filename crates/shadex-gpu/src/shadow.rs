@@ -1188,6 +1188,100 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+/// How many threads [`wide`] keeps for its jobs: a quarter of the host's
+/// processors, two at least and six at most.
+fn wide_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+}
+
+/// What a frame's own preparation took, in every build: the copying of title
+/// memory, by the way it was copied, so a stalled frame's "preparing
+/// submissions" names the cost that filled it (`crate::hitch`).
+///
+/// [0] ns and [1] bytes of pages the write watch named written, [2] ns and
+/// [3] bytes of spans copied whole (memory that cannot be write-watched, so
+/// every refresh reads all of it), [4] ns asking the write watch, [5] whole
+/// spans copied.
+pub(crate) static COPY_US: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`COPY_US`] now.
+pub(crate) fn copy_us() -> [u64; 6] {
+    COPY_US.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Adds `took` and `bytes` to [`COPY_US`]'s pair at `at`.
+fn note_copy(took: std::time::Duration, bytes: usize, at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    COPY_US[at].fetch_add(took.as_nanos() as u64, Relaxed);
+    COPY_US[at + 1].fetch_add(bytes as u64, Relaxed);
+}
+
+/// A span copied whole (`Shadow::update_free`'s unwatched path).
+fn note_whole(took: std::time::Duration, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    note_copy(took, bytes, 2);
+    COPY_US[5].fetch_add(1, Relaxed);
+}
+
+/// The spans a read of title memory is cut into for [`wide`], and the least
+/// one is cut at all.
+const READ_SPLIT: usize = 1 << 20;
+const READ_SPLIT_LEAST: usize = 4 << 20;
+
+/// Whether a read of `len` bytes into memory of ours is worth cutting for
+/// [`wide`] now, and how many pieces.
+///
+/// A read of cold title memory is a page fault apiece, and a fault on a page
+/// that is not in memory waits for the disk: done on one thread, the waits
+/// are one after another (a run read 50-250 MB of the title's memory that way
+/// inside one frame after a crash in the world, at 75-300 MB/s, and the hitch
+/// lines charged 0.4-1.3 s of "preparing submissions"; `crate::hitch`). Cut
+/// into pieces, the misses are in flight together, and the reads of the
+/// pieces that *are* in memory run at memory speed on the other threads.
+///
+/// Not while a `wide` job itself is reading: that job was already cut, and a
+/// cut of a cut would only add queueing.
+pub(crate) fn read_split(len: usize) -> usize {
+    if len < READ_SPLIT_LEAST || READ_IN_JOB.with(|f| f.get()) {
+        return 0;
+    }
+    let n = wide_threads();
+    // Whole pieces, and never more of them than the span fills.
+    let n = n.min(len.div_ceil(READ_SPLIT));
+    (n >= 2).then_some(n).unwrap_or(0)
+}
+
+thread_local! {
+    /// Set on a thread running a piece of a read of ours: it does not cut
+    /// its own read again.
+    static READ_IN_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Copies `len` bytes from title memory at `src` into memory of ours at `dst`
+/// (`crate::host::copy_mapped`'s read), cut into `n` pieces run by [`wide`].
+pub(crate) fn read_wide(dst: *mut u8, src: *const u8, len: usize, n: usize, copy: fn(*mut u8, *const u8, usize)) {
+    let piece = len.div_ceil(n);
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..n)
+        .map(|i| {
+            let off = i * piece;
+            if off >= len {
+                return Box::new(|| {}) as Box<dyn FnOnce() + Send>;
+            }
+            let take = piece.min(len - off);
+            let (d, s) = (dst as usize + off, src as usize + off);
+            Box::new(move || {
+                let was = READ_IN_JOB.with(|f| f.replace(true));
+                let _ = shadex_core::threads::caught("a piece of a read of title memory", || {
+                    copy(d as *mut u8, s as *const u8, take)
+                });
+                READ_IN_JOB.with(|f| f.set(was));
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -3280,6 +3374,7 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
+            let asking_started = std::time::Instant::now();
             let copied_opt = WATCH_SCRATCH.with(|cell| MARK_SCRATCH.with(|mark_cell| {
                 let mut written = cell.borrow_mut();
                 let mut marks = mark_cell.borrow_mut();
@@ -3290,6 +3385,7 @@ impl Shadow {
                     &mut written,
                     skip.then_some(&mut *marks),
                 );
+                note_copy(asking_started.elapsed(), to - from, 4);
                 let now = asked?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3320,7 +3416,9 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::regions::why(from, to, crate::regions::Why::Unwatched);
+        let whole_started = std::time::Instant::now();
         self.copy(from, to);
+        note_whole(whole_started.elapsed(), to - from);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -3333,6 +3431,14 @@ impl Shadow {
     /// nothing was written in since a walk found all of it copied is passed
     /// over without looking at its pages.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], marks: &[(usize, u64)], skip: bool) -> usize {
+        let started = std::time::Instant::now();
+        let copied = self.copy_stale_in(from, to, now, written, marks, skip);
+        note_copy(started.elapsed(), copied, 0);
+        copied
+    }
+
+    /// [`Shadow::copy_stale`], without the count of what it copied.
+    fn copy_stale_in(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], marks: &[(usize, u64)], skip: bool) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();

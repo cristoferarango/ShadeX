@@ -14558,6 +14558,20 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // Into title memory: through the kernel (its protection is the
     // title's, or ours just given back; `crate::safecopy` reads in place
     // only into memory of ours).
+    //
+    // A wide read into memory of ours is cut and run by the kept threads
+    // (`crate::shadow::read_wide`): a cold page's fault waits for the disk,
+    // and one thread waits for them one after another. Each piece keeps
+    // this function's own way of reading, fallback and all.
+    if !title_dst {
+        let pieces = crate::shadow::read_split(len);
+        if pieces > 0 {
+            crate::shadow::read_wide(dst, src, len, pieces, read_one);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+            return;
+        }
+    }
     let whole = read_to(src, dst, len, !title_dst);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
@@ -14581,6 +14595,24 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// One piece of a read of title memory into memory of ours, cut for
+/// [`crate::shadow::read_wide`]: the same read and the same fallback
+/// [`copy_mapped`] makes for a whole range, over `[src, src + len)`.
+fn read_one(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    prefetch(src as usize, len);
+    if read_to(src, dst, len, true) {
+        return;
+    }
+    if len >= 64 << 10 {
+        read_sparse(src, dst, len);
+    } else {
+        read_pieces(src, dst, len, true);
+    }
 }
 
 /// Since the start: [`prefetch`] calls that the system took, and the bytes
