@@ -9929,6 +9929,10 @@ impl Host {
             fence: ID3D12Fence,
             event: HANDLE,
             sent: u64,
+            /// The buffer of the last read and its size: a level read again
+            /// (or another of a size it holds) reuses it instead of making a
+            /// resource a read, and letting it go after.
+            readback: Option<(ID3D12Resource, u64)>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -9941,11 +9945,19 @@ impl Host {
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list, fence, event, sent: 0, readback: None })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+        let reused = o.readback.as_ref().filter(|(_, cap)| *cap >= total).map(|(b, _)| b.clone());
+        let buffer = match reused {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+                o.readback = Some((buffer.clone(), total));
+                buffer
+            }
+        };
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
