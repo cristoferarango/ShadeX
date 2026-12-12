@@ -92,6 +92,13 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// The graphics pipelines held resident now ([`make`]): each one's driver's
+/// code and its shaders stay in the process for as long as it is held, so the
+/// count is what a run pays in memory for keeping them.
+pub(crate) fn resident_graphics() -> u64 {
+    make::resident_graphics()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))

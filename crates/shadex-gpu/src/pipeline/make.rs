@@ -198,7 +198,16 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
-        let always_keep = compute || keep_graphics_pipelines();
+        // `SHADEX_KEEP_GRAPHICS_PIPELINES` holds every graphics pipeline made
+        // for the whole run, and one run made 87,132 of them resident: 11.7 GB
+        // of the process's private memory, the size of the blobs on disk, for
+        // the few thousand a session draws with (the module's text). It is not
+        // a reason to go on holding them when the machine's commit is running
+        // out, so it follows the same guard as the ones draws asked for: a
+        // released pipeline is made again from its blob at its first draw, in
+        // milliseconds, so the guard costs a little of the title's thread and
+        // not a fault.
+        let always_keep = compute || self_kept_by_choice(commit_low);
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -653,6 +662,37 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
 
 fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
+}
+
+/// The graphics pipelines held resident now: [`KEPT_FOR_DRAWS`]. Each holds
+/// its driver's code and its shaders in the process for the whole run, so
+/// this is the count a run's memory is read against
+/// (`crate::sessionwatch`'s figures).
+pub(crate) fn resident_graphics() -> u64 {
+    KEPT_FOR_DRAWS.load(Ordering::Relaxed)
+}
+
+/// Whether a graphics pipeline is kept because every one is to be
+/// ([`keep_graphics_pipelines`]), under the guard the machine's commit puts on
+/// the rest ([`kept_under_commit_guard`]).
+///
+/// The guard is said once, so a run whose pipelines were expected to stay is
+/// not taken for one that lost them: what is released is made again from its
+/// blob at its first draw.
+fn self_kept_by_choice(commit_low: bool) -> bool {
+    let keep = kept_under_commit_guard(keep_graphics_pipelines(), commit_low);
+    if keep_graphics_pipelines() && !keep {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "pipelines: every graphics pipeline is asked to be kept resident, but Windows system commit is \
+                 running out: the ones made from here are released after their blob, as a draw that asks for one \
+                 makes it again in milliseconds (SHADEX_KEEP_GRAPHICS_PIPELINES=0 asks for that from the start, and \
+                 each held pipeline costs its driver's code in memory for the whole run)"
+            );
+        }
+    }
+    keep
 }
 
 /// The pipeline worker count asked for in the settings file's `[layer]`

@@ -421,7 +421,16 @@ fn figures() -> Vec<Figure> {
     ));
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
-    out.push(Figure::count("heaps of placed buffers released", released));
+    // Cumulative since the start, against the live count above: a heap is made
+    // and let go many times in a run, so this one only ever rises.
+    out.push(Figure::count("heaps of placed buffers released so far", released));
+    // The graphics pipelines held for the run, whose driver's code is the
+    // layer's largest single cost in memory when every one is kept
+    // (`SHADEX_KEEP_GRAPHICS_PIPELINES`): the count is what a run pays for.
+    out.push(Figure::count(
+        "graphics pipelines held resident",
+        crate::pipeline::resident_graphics(),
+    ));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));

@@ -247,32 +247,29 @@ pub fn title() -> Title {
 /// A hard floor under the working set stops the trimming of what is used
 /// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE`), and with it most of that re-reading.
 ///
-/// `SHADEX_WORKING_SET_MB` names the floor (0: nothing set, the system's
-/// own). It defaults to an eighth of the machine's memory, within 1-8 GiB.
-/// Setting it needs `SE_INCREASE_QUOTA_NAME`; where the process has no such
-/// privilege the call is refused and the run goes on as before.
+/// `SHADEX_WORKING_SET_MB` names the floor, within 1-8 GiB: **nothing is set
+/// unless it names one**. It did default to an eighth of the machine's memory,
+/// and a run on a 64 GB host asked Windows for 8164 MB and was refused
+/// (error 87, an invalid parameter: a hard minimum needs
+/// `SE_INCREASE_QUOTA_NAME` and a maximum at or above it, which the process's
+/// own limits did not give). Two reasons it stays off now: a floor that
+/// cannot be set is a line of the log and nothing else, and a floor that
+/// can be set holds that much of the machine in the process whether or not
+/// the frame needs it — the opposite of what a run short of memory wants.
 pub fn keep_pages_resident() {
     use windows_sys::Win32::System::Memory::{
         GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const LEAST: usize = 1 << 30;
     const MOST: usize = 8 << 30;
-    let named = std::env::var("SHADEX_WORKING_SET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-    if named == Some(0) {
+    let Some(floor_mb) = std::env::var("SHADEX_WORKING_SET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    else {
         return;
-    }
-    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
-    // SAFETY: a plain query of the machine's memory, into a structure of the
-    // size it names.
-    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return;
-    }
-    let floor_mb = match named {
-        Some(mb) => mb,
-        None => (status.ullTotalPhys >> 20) / 8,
     };
+    if floor_mb == 0 {
+        return;
+    }
     let floor = ((floor_mb as usize) << 20).clamp(LEAST, MOST);
     let process = unsafe { GetCurrentProcess() };
     let (mut lowest, mut highest, mut flags) = (0usize, 0usize, 0u32);
