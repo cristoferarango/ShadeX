@@ -164,6 +164,22 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
     let waiting = std::time::Instant::now();
+    // Noted in the thread's slot only when the lock is busy, so the stall
+    // report names a present that waited for another thread's pass (and the
+    // place it waited from) instead of leaving the wait unattributed. The
+    // try is the fast path: an uncontended take costs nothing here.
+    let _noted = match RELEASING.try_lock() {
+        Ok(one) => {
+            RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return one;
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let one = e.into_inner();
+            RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return one;
+        }
+        Err(std::sync::TryLockError::WouldBlock) => crate::stall::doing(crate::stall::Doing::SubmitLock, by as u64),
+    };
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     one
@@ -174,6 +190,15 @@ fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn release_waited() -> [u64; 5] {
     RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
 }
+
+/// [`RELEASE_WAITED`] as they stand, kept rather than taken: what a single
+/// frame is charged for when it waits to send ([`crate::hitch`]).
+pub(crate) fn release_waited_read() -> [u64; 5] {
+    RELEASE_WAITED.each_ref().map(|w| w.load(Ordering::Relaxed))
+}
+
+/// The places [`RELEASE_WAITED`] counts, for a line that names them.
+pub(crate) const RELEASERS: [&str; 5] = ["the title's queue calls", "the title's presents", "fence signals", "the look after a landing", "the memory value watcher"];
 
 /// Whether a queue stands at a wait for a memory value that is not met
 /// ([`release_held`] says so each time it has looked), and the word for the

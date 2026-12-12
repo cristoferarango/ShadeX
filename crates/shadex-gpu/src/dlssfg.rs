@@ -1757,9 +1757,14 @@ impl Presenting {
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
+        let called = Instant::now();
         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
             PRESENTED.fetch_add(1, Relaxed);
         }
+        // Its own phase: a Present that holds the graphics queue's lock for
+        // seconds is the stall, whatever the queue was asked for
+        // (`crate::hitch`).
+        crate::hitch::phase(crate::hitch::PRESENT, called.elapsed());
     }
 
     /// The title's next frame is here: of what still waits, the generated

@@ -43,6 +43,11 @@ pub(crate) enum Doing {
     /// Waiting for the line of submissions sent ahead to move (a flight
     /// landed, joined, or the relay moved).
     LineWait,
+    /// Waiting to take the submission lock (`queue::RELEASING`; argument:
+    /// the place that waits, as [`crate::queue`] counts it). Held across a
+    /// whole pass, preparation included, so this is where a present can
+    /// wait for another thread's hundreds of milliseconds of copying.
+    SubmitLock,
     /// Waiting for the other threads' jobs of a wide refresh.
     WideWait,
     /// Waiting for a pipeline another thread makes.
@@ -53,7 +58,7 @@ pub(crate) enum Doing {
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -63,6 +68,7 @@ impl Doing {
             Doing::Handler,
             Doing::CardWait,
             Doing::LineWait,
+            Doing::SubmitLock,
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
@@ -171,6 +177,7 @@ fn zone(what: Doing) -> shadex_tracy::Zone {
         Doing::Handler => at!("guard fault: a write to a guarded block"),
         Doing::CardWait => at!("wait: the card (a fence)"),
         Doing::LineWait => at!("wait: the line of flights"),
+        Doing::SubmitLock => at!("wait: the submission lock"),
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),

@@ -131,6 +131,20 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// The use past which the system starts moving the layer's memory to
+    /// the PC's memory, on the way to removing the device: the budget less
+    /// a thirty-second of it, between [`WALL_LEAST`] and [`WALL_MOST`].
+    ///
+    /// The target is the aim; this is the cliff. One run at a target of
+    /// 10.1 GB of a budget of 10.8 sat between 10.1 and 10.7 GB and took
+    /// frames of 926 and 578 ms at the top of that range, recovering each
+    /// time: the system paged what went past the budget and the pager then
+    /// had to bring it back. Whatever room the layer keeps, it is this
+    /// reserve that keeps it off that.
+    pub(crate) fn wall(&self) -> u64 {
+        self.budget.saturating_sub((self.budget / 32).clamp(WALL_LEAST, WALL_MOST))
+    }
 }
 
 /// The least margin between the budget and the target. (A sixteenth of the
@@ -138,6 +152,10 @@ impl Figures {
 /// 5226 MB that never moved, with streamed textures thinned for want of
 /// room.)
 const MARGIN_LEAST: u64 = 160 << 20;
+/// The bounds of [`Figures::wall`]: the room kept under the system's budget
+/// whatever the budget is.
+const WALL_LEAST: u64 = 256 << 20;
+const WALL_MOST: u64 = 640 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -392,6 +410,34 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    // The order the module comment gives, enforced every frame instead of
+    // only where a pool is about to refuse an object: past the target the
+    // caches go first (the kept mip textures, the staging arenas' idle
+    // space, an idle card spare), so the room a title's next allocation
+    // needs is there before it asks. A trim under its limit drops nothing.
+    if card_over {
+        reclaim_if_leaning();
+    }
+    // The wall: the system's own budget less a reserve (the cliff named at
+    // [`Figures::wall`]). Past it the system pages the card's memory and
+    // frames take hundreds of milliseconds; said once, with what the
+    // figures were, so a run's log names the moment the layer got there.
+    if let Some(f) = figures()
+        && f.used > f.wall()
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                used_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                wall_mb = f.wall() >> 20,
+                target_mb = f.target() >> 20,
+                "card memory: the use is past the wall under the system's budget (said once), where the system starts \
+                 moving the layer's memory to the PC's memory and frames can take hundreds of milliseconds; what is a \
+                 cache is dropped every frame from here until the use is under the target again"
+            );
+        }
+    }
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
@@ -502,12 +548,31 @@ pub(crate) fn tight_budget() -> bool {
 /// about to refuse an object, so a title that is merely tight keeps its
 /// objects on the card instead of being served from title memory.
 pub(crate) fn reclaim() {
+    let started = std::time::Instant::now();
     crate::mips::reclaim();
     let finished = crate::host::finished();
     let now = crate::host::now_ms();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle_card_spare();
+    RECLAIMS.fetch_add(1, Relaxed);
+    RECLAIM_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The sweeps of [`reclaim`] so far, and the microseconds they took: what a
+/// long frame is charged for when the card is at its target
+/// ([`crate::hitch`]).
+static RECLAIMS: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_US: AtomicU64 = AtomicU64::new(0);
+
+/// The sweeps of [`reclaim`] so far.
+pub(crate) fn reclaims() -> u64 {
+    RECLAIMS.load(Relaxed)
+}
+
+/// The microseconds spent in [`reclaim`] so far.
+pub(crate) fn reclaim_us() -> u64 {
+    RECLAIM_US.load(Relaxed)
 }
 
 /// [`reclaim`] while the card's use stands at its target, at most every

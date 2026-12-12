@@ -619,6 +619,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Every microsecond a title thread has spent waiting for pipelines so far
+/// ([`crate::hitch`] reads it at each present to charge one frame).
+pub(crate) fn waited_us() -> u64 {
+    make::blocked_us()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

@@ -106,6 +106,54 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `SHADEX_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// Names this run asked the folder for and did not find ([`Absent`]),
+    /// so the same question is not put to the system again.
+    absent: Mutex<Absent>,
+}
+
+/// The names a run found absent, answered from memory instead of the folder.
+///
+/// A name is a hash of what the pipeline is made of, so its answer cannot
+/// change during a run except by this run's own writer ([`keep`] takes the
+/// name out). The question is asked once for every pipeline the title
+/// creates — tens of thousands while a world loads — and each answer from
+/// the folder is a `metadata` or a `read` on Windows: an open, a query and
+/// a close of the same directory, every one of them. One run's compiler
+/// threads were sampled with `NtCreateFile` at 96% of their time while the
+/// title waited for its world.
+#[derive(Default)]
+struct Absent {
+    names: std::collections::HashSet<String>,
+    /// Set once [`ABSENT_MOST`] names are held: later ones are asked of the
+    /// folder and not remembered, so a run of unknown pipelines cannot grow
+    /// this without bound.
+    full: bool,
+}
+
+/// The names [`Absent`] holds at most (about 10 MB): past a hundred
+/// thousand distinct pipelines in a run, the folder is asked again.
+const ABSENT_MOST: usize = 100_000;
+
+impl Absent {
+    fn holds(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    fn note(&mut self, name: &str) {
+        if self.full {
+            return;
+        }
+        if self.names.len() >= ABSENT_MOST {
+            self.full = true;
+            return;
+        }
+        self.names.insert(name.to_owned());
+    }
+
+    /// This run wrote `name`: it is not absent any more.
+    fn found(&mut self, name: &str) {
+        self.names.remove(name);
+    }
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -174,16 +222,29 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, absent: Mutex::default() }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
+        // Asked before, and absent: the folder has not changed since unless
+        // we wrote it (`keep` takes it out).
+        if self.absent.lock().unwrap_or_else(|e| e.into_inner()).holds(name) {
+            COUNTS.answered_from_memory.fetch_add(1, Relaxed);
+            return false;
+        }
+        let there = self.entries.as_ref().is_some_and(|dir| {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        });
+        if !there
+            && self.entries.is_some()
+            && let Ok(mut absent) = self.absent.lock()
+        {
+            absent.note(name);
+        }
+        there
     }
 }
 
@@ -561,11 +622,21 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
+    // Asked before, and absent (`Absent`): the folder is not asked again.
+    if store.absent.lock().unwrap_or_else(|e| e.into_inner()).holds(name) {
+        COUNTS.answered_from_memory.fetch_add(1, Relaxed);
+        return Found::Absent;
+    }
     let _zone = shadex_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut absent) = store.absent.lock() {
+                absent.note(name);
+            }
+            Found::Absent
+        }
         Err(_) => Found::Damaged,
         Ok(bytes) => {
             let whole = bytes.len() > HEADER
@@ -623,6 +694,9 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Questions answered from memory because the name was found absent
+    /// earlier in the run (`Absent`), instead of asking the folder.
+    answered_from_memory: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -647,6 +721,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    answered_from_memory: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -820,6 +895,11 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    // This run made it: the name is not absent any more, whether it was
+    // asked before or not.
+    if let Ok(mut absent) = store.absent.lock() {
+        absent.found(name);
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -988,6 +1068,7 @@ fn say(at: &str) {
         loaded_with_blob = loaded,
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
+        answered_from_memory = COUNTS.answered_from_memory.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,
         written = COUNTS.written.load(Relaxed),
@@ -1004,7 +1085,8 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
+         thread and their MB, its queue now and at most, the questions answered from memory as absent \
+         instead of asking the folder, and the times: writes, GetCachedBlob, reads, creation \
          with a blob and without by kind, and the MB of the blobs created with by kind"
     );
 }

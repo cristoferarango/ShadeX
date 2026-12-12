@@ -2360,6 +2360,26 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// What one frame is charged for, as [`SUBMISSION_US`], [`PREPARING`] and
+/// [`COPY_BACK`] read at one moment: microseconds preparing submissions,
+/// microseconds waiting for the card, nanoseconds of copies and their
+/// bytes, microseconds copying back and its bytes.
+///
+/// These counters are never set to 0 (the frame-rate line keeps its own
+/// copy of them and reports differences), so a frame can be told what it
+/// cost between two presents ([`crate::hitch`]) without losing the figure
+/// to a line logged in between.
+pub(crate) fn charges() -> [u64; 6] {
+    [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[1].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        COPY_BACK[1].load(Ordering::Relaxed),
+    ]
+}
+
 /// Adds a wide flush's wall time to `counter`. A wide flush's jobs do not
 /// write this counter at all (their own nanoseconds go nowhere; only the
 /// flush's wall time counts), so an overlapping flush's increments and a
@@ -15415,6 +15435,9 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// [`charges`] as they were at the last line: what the line's seconds
+    /// are made of, and what a single frame is charged for.
+    charges: [u64; 6],
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -15432,6 +15455,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            charges: charges(),
             caption: None,
             plots: Plots::new(),
         }
@@ -15452,9 +15476,11 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let (hitches, longest_hitch) = crate::hitch::take_summary();
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
+                 frames over the hitch threshold since the last line: {}, the longest of them {:.1} ms",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15464,6 +15490,8 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+                hitches,
+                longest_hitch,
             );
         }
         times.clear();
@@ -15481,6 +15509,9 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
+        // A frame far longer than the one before it, with what filled it
+        // (`crate::hitch`): the interval line says how long, not what.
+        crate::hitch::present(now);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "shadex_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -15501,13 +15532,16 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        // The counters are read and kept rather than taken, so a single
+        // frame can be told what it was charged for too (`crate::hitch`).
+        let charges = charges();
+        let [cpu, gpu] = [0, 1].map(|i| charges[i].saturating_sub(self.charges[i]) as f64 / 1000.0 / frames);
+        let [copy_ms, copy_mb] = [2, 3]
+            .map(|i| charges[i].saturating_sub(self.charges[i]) as f64 / 1e6 / frames);
+        let [back_ms, back_mb] = [4, 5].map(|i| {
+            charges[i].saturating_sub(self.charges[i]) as f64 / [1e3, 1e6][i - 4] / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| PREPARING[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
+        self.charges = charges;
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -17879,6 +17913,9 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = shadex_tracy::zone!("present: copy and Present");
+        // From here to `meter.frame` is ours: the hitch line tells that part
+        // of a long frame from the title's own (`crate::hitch`).
+        crate::hitch::entering();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17998,12 +18035,19 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; shadex's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
+        let generating = std::time::Instant::now();
+        let generated = !streamline
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now);
+        if !streamline {
+            // Frame generation does the copy of the picture and the Present
+            // itself; its own phase says which, and this one is the whole.
+            crate::hitch::phase(crate::hitch::GENERATED, generating.elapsed());
+        }
+        if generated {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        let layering = std::time::Instant::now();
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -18116,6 +18160,7 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            crate::hitch::phase(crate::hitch::LAYER, layering.elapsed());
             {
                 let _zone = shadex_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -18126,8 +18171,12 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                // The driver's own call, which is where a present of
+                // seconds goes when it is not ours (`crate::hitch`).
+                let spent = called.elapsed();
+                crate::hitch::phase(crate::hitch::PRESENT, spent);
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, spent);
                 }
             }
             // The meter counts the title's frames, whatever the swap chain

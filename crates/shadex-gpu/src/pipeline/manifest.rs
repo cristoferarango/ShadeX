@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "SHADEX_PRELOAD",
     "SHADEX_KEEP_GRAPHICS_PIPELINES",
     "SHADEX_KEEP_DRAWN_PIPELINES",
@@ -69,6 +69,12 @@ const RUNTIME_ONLY: [&str; 27] = [
     "SHADEX_INPUT_SCRIPT",
     "SHADEX_WARM_MANIFEST",
     "SHADEX_STALL_S",
+    // What the thread that presents is raised to, and the hitches' own
+    // threshold and log: none reaches a pipeline's description.
+    "SHADEX_HITCH_MS",
+    "SHADEX_HITCH_SAY",
+    "SHADEX_HITCH_LOG",
+    "SHADEX_PRESENTER_PRIORITY",
     "SHADEX_STACKS",
     "SHADEX_STACKS_AT_KILL",
     "SHADEX_TITLE_WATCHDOG",

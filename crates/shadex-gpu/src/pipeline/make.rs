@@ -1285,6 +1285,13 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// Every microsecond a title thread spent in a pipeline wait so far, for a
+/// single frame to be told what waiting for a pipeline cost it
+/// ([`crate::hitch`]).
+pub(crate) fn blocked_us() -> u64 {
+    BLOCKED_US.load(Ordering::Relaxed)
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
