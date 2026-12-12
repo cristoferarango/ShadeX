@@ -1194,9 +1194,9 @@ fn wide_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
-/// What a frame's own preparation took, in every build: the copying of title
-/// memory, by the way it was copied, so a stalled frame's "preparing
-/// submissions" names the cost that filled it (`crate::hitch`).
+/// What a frame's own preparation took in the copying of title memory, by
+/// the way it was copied, so a stalled frame's "preparing submissions"
+/// names the cost that filled it (`crate::hitch`).
 ///
 /// [0] ns and [1] bytes of pages the write watch named written, [2] ns and
 /// [3] bytes of spans copied whole (memory that cannot be write-watched, so
@@ -1229,8 +1229,8 @@ fn note_whole(took: std::time::Duration, bytes: usize) {
 const READ_SPLIT: usize = 1 << 20;
 const READ_SPLIT_LEAST: usize = 4 << 20;
 
-/// Whether a read of `len` bytes into memory of ours is worth cutting for
-/// [`wide`] now, and how many pieces.
+/// Whether a read of `len` bytes is worth cutting for [`wide`] now, and how
+/// many pieces.
 ///
 /// A read of cold title memory is a page fault apiece, and a fault on a page
 /// that is not in memory waits for the disk: done on one thread, the waits
@@ -1239,11 +1239,8 @@ const READ_SPLIT_LEAST: usize = 4 << 20;
 /// lines charged 0.4-1.3 s of "preparing submissions"; `crate::hitch`). Cut
 /// into pieces, the misses are in flight together, and the reads of the
 /// pieces that *are* in memory run at memory speed on the other threads.
-///
-/// Not while a `wide` job itself is reading: that job was already cut, and a
-/// cut of a cut would only add queueing.
 pub(crate) fn read_split(len: usize) -> usize {
-    if len < READ_SPLIT_LEAST || READ_IN_JOB.with(|f| f.get()) {
+    if len < READ_SPLIT_LEAST {
         return 0;
     }
     let n = wide_threads();
@@ -1252,15 +1249,9 @@ pub(crate) fn read_split(len: usize) -> usize {
     (n >= 2).then_some(n).unwrap_or(0)
 }
 
-thread_local! {
-    /// Set on a thread running a piece of a read of ours: it does not cut
-    /// its own read again.
-    static READ_IN_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Copies `len` bytes from title memory at `src` into memory of ours at `dst`
 /// (`crate::host::copy_mapped`'s read), cut into `n` pieces run by [`wide`].
-pub(crate) fn read_wide(dst: *mut u8, src: *const u8, len: usize, n: usize, copy: fn(*mut u8, *const u8, usize)) {
+pub(crate) fn read_wide(dst: *mut u8, src: *const u8, len: usize, n: usize, title_dst: bool) {
     let piece = len.div_ceil(n);
     let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..n)
         .map(|i| {
@@ -1271,11 +1262,9 @@ pub(crate) fn read_wide(dst: *mut u8, src: *const u8, len: usize, n: usize, copy
             let take = piece.min(len - off);
             let (d, s) = (dst as usize + off, src as usize + off);
             Box::new(move || {
-                let was = READ_IN_JOB.with(|f| f.replace(true));
                 let _ = shadex_core::threads::caught("a piece of a read of title memory", || {
-                    copy(d as *mut u8, s as *const u8, take)
+                    crate::host::copy_span(d as *mut u8, s as *const u8, take, title_dst)
                 });
-                READ_IN_JOB.with(|f| f.set(was));
             }) as Box<dyn FnOnce() + Send>
         })
         .collect();

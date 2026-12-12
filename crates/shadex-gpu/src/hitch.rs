@@ -646,9 +646,11 @@ struct Watch {
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
-/// [`crate::shadow::copy_us`] at the previous line: what the copying of title
-/// memory took between two lines, in the line's own words.
-static PREPARING_SEEN: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+/// [`crate::shadow::copy_us`] and [`crate::host::step_us`] at the previous
+/// line: what the preparation of a submission took between two lines, by the
+/// kind of step and by the way title memory was copied, in the line's own
+/// words.
+static PREPARING_SEEN: Mutex<([u64; 5], [u64; 6])> = Mutex::new(([0; 5], [0; 6]));
 
 /// A frame was presented at `now`: says the line if it came too long after
 /// the present before it.
@@ -790,28 +792,45 @@ fn line(
         ms(c.prep_us),
     ));
     {
-        // Of the preparing, what the copying of title memory took, by the way
-        // it was copied (since the previous line, which is the frame that
-        // stalled when the line says one frame).
-        let now = crate::shadow::copy_us();
+        // Of the preparing, which kind of step took it, and in the copying of
+        // title memory, how it was copied (since the previous line, which is
+        // the frame that stalled when the line says one frame).
         let mut seen = PREPARING_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let was = std::mem::replace(&mut *seen, now);
-        let d: Vec<f64> = now.iter().zip(was).map(|(&a, b)| a.saturating_sub(b) as f64).collect();
+        let steps_now = crate::host::step_us();
+        let copy_now = crate::shadow::copy_us();
+        let (steps_was, copy_was) = std::mem::replace(&mut *seen, (steps_now, copy_now));
+        let d = |now: &[u64; 5], was: [u64; 5]| -> [f64; 5] {
+            std::array::from_fn(|i| now[i].saturating_sub(was[i]) as f64)
+        };
+        let s = d(&steps_now, steps_was);
+        let cd: Vec<f64> = copy_now.iter().zip(copy_was).map(|(&a, b)| a.saturating_sub(b) as f64).collect();
         // Before the first line there is no previous read: the totals are
         // since the process started, and the line says so.
-        let first = was == [0; 6];
-        if d.iter().any(|&v| v >= 1e3) {
+        let first = steps_was == [0; 5];
+        if s.iter().any(|&v| v >= 1e3) {
             parts.push(format!(
-                "{}of the preparing, the reading of the title's memory: {:.1} ms for {} MB of pages the write \
+                "{}of the preparing: {:.1} ms copying the title's memory into our buffers, {:.1} ms filling them, \
+                 {:.1} ms in the title's own calls, {:.1} ms refreshing the title's copies (with the write watch's \
+                 asking), {:.1} ms in other steps",
+                if first { "since the process started, and " } else { "" },
+                ms(s[0] as u64),
+                ms(s[1] as u64),
+                ms(s[2] as u64),
+                ms(s[4] as u64),
+                ms(s[3] as u64),
+            ));
+        }
+        if cd.iter().any(|&v| v >= 1e3) {
+            parts.push(format!(
+                "of that refreshing, the reading of the title's memory: {:.1} ms for {} MB of pages the write \
                  watch named written, {:.1} ms for {} MB copied whole in {} spans (memory that cannot be write-watched, \
                  so every refresh of it reads all of it), {:.1} ms asking the write watch for those pages",
-                if first { "since the process started, and " } else { "" },
-                ms(d[0] as u64),
-                d[1] / 1e6,
-                ms(d[2] as u64),
-                d[3] / 1e6,
-                d[5],
-                ms(d[4] as u64),
+                ms(cd[0] as u64),
+                cd[1] / 1e6,
+                ms(cd[2] as u64),
+                cd[3] / 1e6,
+                cd[5],
+                ms(cd[4] as u64),
             ));
         }
     }

@@ -2434,6 +2434,19 @@ fn count_wide_wall(counter: &std::sync::atomic::AtomicU64, wall: u64) {
     counter.fetch_add(wall, Ordering::Relaxed);
 }
 
+/// What a frame's own preparation took, by kind of step, in microseconds:
+/// copies of the title's memory into host buffers (0), fills of them (1),
+/// runs and host calls (2), other steps (3), and the refreshing of the
+/// title's copies (`Batch::flush`, wide or not, with the asking of the
+/// write watch) (4). For the hitch line, so a stalled frame's "preparing
+/// submissions" names the step that filled it (`crate::hitch`).
+pub(crate) static STEP_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`STEP_US`] now.
+pub(crate) fn step_us() -> [u64; 5] {
+    STEP_US.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -14235,6 +14248,17 @@ impl HostList {
             };
             PREPARING[0].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            // By kind, for the hitch line: which of a submission's steps the
+            // frame's own preparation went to (`crate::hitch`).
+            {
+                let kind = match step {
+                    Step::Copy(..) => 0,
+                    Step::Fill(..) => 1,
+                    Step::Run(_) | Step::Host(_) | Step::HostRead(..) => 2,
+                    _ => 3,
+                };
+                STEP_US[kind].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
+            }
         }
         had_deferred
     }
@@ -14422,6 +14446,7 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = shadex_tracy::zone!("flush: refreshes");
+        let whole = std::time::Instant::now();
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
@@ -14490,6 +14515,7 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        STEP_US[4].fetch_add(whole.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -14511,6 +14537,22 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
         return;
     }
+    // A wide copy is cut and run by the kept threads (`crate::shadow`
+    // `read_wide`): a cold page read on one thread waits for the disk page
+    // after page, and the frame waits with it. Each piece is this same copy
+    // (`copy_span`) over its own range, with its own way of reading, its own
+    // fallback and its own telling of the write watch.
+    let pieces = crate::shadow::read_split(len);
+    if pieces > 0 {
+        crate::shadow::read_wide(dst, src, len, pieces, title_dst);
+        return;
+    }
+    copy_span(dst, src, len, title_dst);
+}
+
+/// [`copy_mapped`] of one range, the whole of it: what a piece of a wide
+/// copy runs, and what a narrow copy is.
+pub(crate) fn copy_span(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // Into a live piece's system copy: the piece does not see it (counted).
     #[cfg(feature = "diagnostics")]
     if title_dst {
@@ -14531,8 +14573,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // [`prefetch`]). Nothing of the copy below changes.
     if !title_dst {
         prefetch(src as usize, len);
-    }
-    #[cfg(feature = "diagnostics")]
+    }    #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, len);
     #[cfg(feature = "diagnostics")]
     if title_dst {
@@ -14558,20 +14599,6 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // Into title memory: through the kernel (its protection is the
     // title's, or ours just given back; `crate::safecopy` reads in place
     // only into memory of ours).
-    //
-    // A wide read into memory of ours is cut and run by the kept threads
-    // (`crate::shadow::read_wide`): a cold page's fault waits for the disk,
-    // and one thread waits for them one after another. Each piece keeps
-    // this function's own way of reading, fallback and all.
-    if !title_dst {
-        let pieces = crate::shadow::read_split(len);
-        if pieces > 0 {
-            crate::shadow::read_wide(dst, src, len, pieces, read_one);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
-            return;
-        }
-    }
     let whole = read_to(src, dst, len, !title_dst);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
@@ -14600,19 +14627,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// One piece of a read of title memory into memory of ours, cut for
 /// [`crate::shadow::read_wide`]: the same read and the same fallback
 /// [`copy_mapped`] makes for a whole range, over `[src, src + len)`.
+#[allow(dead_code)]
 fn read_one(dst: *mut u8, src: *const u8, len: usize) {
-    if len == 0 {
-        return;
-    }
-    prefetch(src as usize, len);
-    if read_to(src, dst, len, true) {
-        return;
-    }
-    if len >= 64 << 10 {
-        read_sparse(src, dst, len);
-    } else {
-        read_pieces(src, dst, len, true);
-    }
+    copy_span(dst, src, len, false);
 }
 
 /// Since the start: [`prefetch`] calls that the system took, and the bytes
