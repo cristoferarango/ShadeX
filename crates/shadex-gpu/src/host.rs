@@ -2023,6 +2023,20 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Of [`SUBMISSION_US`]'s preparing: the microseconds a submitting thread
+/// stood waiting to take the submission lock (`Host::submitted`), since the
+/// last frame-rate line. A preparation is charged whole, and another
+/// thread's preparation holds the lock across all of it
+/// ([`crate::queue::RELEASING`] tells a present's own wait apart from it):
+/// with this figure a long frame says whether the preparing was work or
+/// another thread's work stood in the way (`crate::hitch`).
+static SUBMITTED_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SUBMITTED_WAIT_US`], taken.
+pub(crate) fn submitted_wait_us() -> u64 {
+    SUBMITTED_WAIT_US.load(Ordering::Relaxed)
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -7740,7 +7754,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, "the relay", target);
                     })
                 };
                 if waited.is_err() {
@@ -10052,7 +10066,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = shadex_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "a mip level read back", sent);
                 Ok(())
             })()
         };
@@ -10209,7 +10223,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = shadex_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_card(event, "the relay's fetch", sent);
                 drop(waiting);
                 Ok(after)
             })()
@@ -10640,7 +10654,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event, "a submission waited for at once", value);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11298,7 +11312,9 @@ impl Host {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
+        let at_lock = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        SUBMITTED_WAIT_US.fetch_add(at_lock.elapsed().as_micros() as u64, Ordering::Relaxed);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -11422,7 +11438,12 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let at_lock = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // The wait for another thread's preparation is the lock's own
+        // ([`SUBMITTED_WAIT_US`]): the preparing below is charged whole, and
+        // a long frame has to be able to say which of the two it was.
+        SUBMITTED_WAIT_US.fetch_add(at_lock.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -13956,6 +13977,30 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
+            // The title memory the steps below read (their copies' and
+            // fills' sources, their refreshes' ranges), named to the system
+            // before the first of them runs. Read one page at a time inside
+            // the frame, a cold page is the disk's latency apiece: the frame
+            // that read a copy after a crash in the world read 50-250 MB of
+            // them and spent 0.3-1.3 s in faults, and the hitch line charged
+            // it to "preparing submissions" (`crate::hitch`). Named together
+            // here, the system has the reads in flight when the copies
+            // start.
+            {
+                let mut want: Vec<(usize, usize)> = Vec::with_capacity(deferred.copies.len());
+                for step in &deferred.copies {
+                    let (from, len) = match step {
+                        Step::Copy(_, src, len, _) | Step::Fill(_, src, len, _) => (*src, *len),
+                        Step::Refresh(_, address, len, _) | Step::Exact(_, address, len, _) => (*address, *len),
+                        Step::HostRead(address, len, _) => (*address, *len),
+                        Step::Run(_) | Step::Host(_) | Step::GpuWrite(..) => continue,
+                    };
+                    if len != 0 && from != 0 {
+                        want.push((from, from.saturating_add(len)));
+                    }
+                }
+                prefetch_ranges(&mut want);
+            }
             had_work
         };
         // Diagnostics: the pass recorder's executions on the list get their
@@ -14358,6 +14403,21 @@ impl Batch {
         } else {
             crate::vmcalls::Phase::RefreshSmall
         });
+        // The title ranges these copies read, named to the system in one go
+        // before any of them runs: each update prefetches its own span, and
+        // taken one after the other the reads come one after the other, each
+        // after the copy that asked for it. Named here, all of them are in
+        // flight when the first copy starts (`prefetch_ranges`), on one
+        // thread or on [`WIDE_FROM`] of them.
+        {
+            let mut want: Vec<(usize, usize)> = self
+                .refreshes
+                .iter()
+                .filter(|r| r.from <= r.to)
+                .map(|r| (r.from, r.to))
+                .collect();
+            prefetch_ranges(&mut want);
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy (skipped when `ask_once` already covers the submission).
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
@@ -14544,7 +14604,56 @@ const PREFETCH_MOST: usize = 64 << 20;
 /// find the pages in memory instead of waiting for the disk a page at a
 /// time.
 pub(crate) fn prefetch(address: usize, len: usize) {
-    if len < PREFETCH_LEAST || address == 0 {
+    prefetch_span(address, len, PREFETCH_LEAST);
+}
+
+/// [`prefetch`] of every range a submission is about to read (its steps'
+/// sources, its refreshes' title ranges) named in one go.
+///
+/// Each range alone is often under [`PREFETCH_LEAST`] and was named to no
+/// one; named one at a time, the reads come one at a time too, each after
+/// the copy that asked for it. Merged here (`PREFETCH_GAP` bridged: the
+/// pages between two copies of one frame are as cold as the copies) and
+/// named before any copy runs, the system has all of the reads in flight
+/// when the first one starts.
+pub(crate) fn prefetch_ranges(ranges: &mut Vec<(usize, usize)>) {
+    /// The gap bridged between two named ranges, the least a merged range
+    /// is worth a hint for, and the most a batch names (a title's declared
+    /// 174 MB buffers read by most lists stay one hint of their own).
+    const PREFETCH_GAP: usize = 256 << 10;
+    const BATCH_LEAST: usize = 128 << 10;
+    const BATCH_MOST: usize = 384 << 20;
+    ranges.retain(|&(from, to)| from != 0 && to > from);
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() == 1 {
+        prefetch_span(ranges[0].0, ranges[0].1 - ranges[0].0, BATCH_LEAST);
+        return;
+    }
+    ranges.sort_unstable();
+    let mut named = 0usize;
+    let (mut at, mut end) = ranges[0];
+    for &(from, to) in ranges.iter().skip(1) {
+        if named < BATCH_MOST && from <= end.saturating_add(PREFETCH_GAP) {
+            end = end.max(to);
+            continue;
+        }
+        if end > at && named < BATCH_MOST {
+            prefetch_span(at, end - at, BATCH_LEAST);
+            named = named.saturating_add(end - at);
+        }
+        (at, end) = (from, to);
+    }
+    if end > at && named < BATCH_MOST {
+        prefetch_span(at, end - at, BATCH_LEAST);
+    }
+}
+
+/// [`prefetch`] of one range, hinted only where it is at least `least`
+/// bytes long.
+fn prefetch_span(address: usize, len: usize, least: usize) {
+    if len < least || address == 0 {
         return;
     }
     let end = address.saturating_add(len);
@@ -14896,14 +15005,16 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. Polls in 1-second
-/// slices so both release and diagnostics builds detect GPU device removal
-/// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
-/// is logged once when reached, then repeated every 60 s while the device is
-/// still present (and again when it eventually completes); only a removed
-/// device or wait failure ends the run.
-fn wait_card(event: HANDLE, what: &'static str) {
-    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+/// Waits for `event`, which the card sets at fence value `at` (0 where the
+/// value is not at hand). Polls in 1-second slices so both release and
+/// diagnostics builds detect GPU device removal promptly and never hang
+/// indefinitely on `INFINITE`. A wait longer than 2 s is logged once, with
+/// the fence value the card has not reached (the stall dump names it too,
+/// `data/stalls.log`), then repeated every 60 s while the device is still
+/// present (and again when it eventually completes); only a removed device
+/// or wait failure ends the run.
+fn wait_card(event: HANDLE, what: &'static str, at: u64) {
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, at);
     let started = std::time::Instant::now();
     let mut warned = false;
     loop {
@@ -14912,9 +15023,11 @@ fn wait_card(event: HANDLE, what: &'static str) {
             |slice| {
                 // SAFETY: an event of ours.
                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
-                if res == WaitSlice::TimedOut && slice == 9 && !warned {
+                if res == WaitSlice::TimedOut && slice == 1 && !warned {
                     warned = true;
-                    tracing::warn!(what, "card wait: not ended after 10 s");
+                    // Two seconds is a frame of seconds' start, not a slow
+                    // submission: what is waited for names it.
+                    tracing::warn!(what, fence = at, "card wait: not ended after 2 s");
                     #[cfg(feature = "diagnostics")]
                     unfinished_flights();
                 }
@@ -16171,6 +16284,26 @@ mod preparing_tests {
         a.join().unwrap();
         b.join().unwrap();
         assert_eq!(counter.load(Ordering::Relaxed), 250 + 120);
+    }
+
+    /// A batch names its ranges once, merged, and nothing one is not worth
+    /// naming: reversed, empty and null ranges are dropped without a call,
+    /// and two contiguous ones are one (a `prefetch` call the system takes
+    /// is what [`super::prefetched`] counts).
+    #[test]
+    fn a_batch_of_ranges_is_named_once_and_merged() {
+        let before = super::prefetched();
+        let mut nothing: Vec<(usize, usize)> = vec![(0, 0), (0, 1 << 20), (1 << 20, 1 << 20), (1 << 20, 1 << 19)];
+        super::prefetch_ranges(&mut nothing);
+        assert_eq!(super::prefetched(), before, "nothing a hint is worth was named");
+
+        let mut bytes = vec![0u8; 3 << 20];
+        let at = bytes.as_mut_ptr() as usize;
+        let mut one: Vec<(usize, usize)> = vec![(at, at + (1 << 20)), (at + (1 << 20), at + (2 << 20))];
+        super::prefetch_ranges(&mut one);
+        let after = super::prefetched();
+        assert_eq!(after[0] - before[0], 1, "the two contiguous ranges are one call: {after:?} against {before:?}");
+        assert!(after[1] - before[1] >= (2 << 20) as u64, "{after:?} against {before:?}");
     }
 }
 

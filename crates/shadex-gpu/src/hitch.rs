@@ -167,6 +167,11 @@ struct Costs {
     /// Microseconds waited to take the submission lock, by place
     /// ([`crate::queue::RELEASERS`]).
     submission_lock: [u64; 5],
+    /// Microseconds of [`Self::prep_us`] that stood waiting for the lock a
+    /// submission holds from its preparing to its copy-back: another
+    /// thread's submission, not work of this frame's own
+    /// ([`crate::host::submitted_wait_us`]).
+    submitted_wait_us: u64,
 }
 
 impl Costs {
@@ -188,6 +193,7 @@ impl Costs {
             layer_us: p[LAYER],
             generated_us: p[GENERATED],
             present_us: p[PRESENT],
+            submitted_wait_us: crate::host::submitted_wait_us(),
             submission_lock: crate::queue::release_waited_read(),
         }
     }
@@ -208,6 +214,7 @@ impl Costs {
             layer_us: self.layer_us.saturating_sub(before.layer_us),
             generated_us: self.generated_us.saturating_sub(before.generated_us),
             present_us: self.present_us.saturating_sub(before.present_us),
+            submitted_wait_us: self.submitted_wait_us.saturating_sub(before.submitted_wait_us),
             submission_lock: std::array::from_fn(|i| {
                 self.submission_lock[i].saturating_sub(before.submission_lock[i])
             }),
@@ -773,6 +780,15 @@ fn line(
         ms(c.pipeline_wait_us),
         ms(c.prep_us),
     ));
+    if c.submitted_wait_us >= 1_000 {
+        // Of the preparing above, this much was not this frame's own work:
+        // another thread's submission held the lock across its preparing
+        // and copy-back (`Host::submitted`).
+        parts.push(format!(
+            "of the preparing, {:.1} ms stood waiting for another thread's submission to give the lock up",
+            ms(c.submitted_wait_us),
+        ));
+    }
     {
         // The lock every sending thread shares (`queue::RELEASING`): a
         // present that waits here waits for another thread's whole pass.

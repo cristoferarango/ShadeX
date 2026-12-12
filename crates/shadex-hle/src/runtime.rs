@@ -235,6 +235,76 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+/// Keeps the pages this process keeps reading in its working set.
+///
+/// The system trims a process's working set whenever memory is short, and a
+/// page it trimmed costs a fault to touch again: a soft one where the page
+/// is still in memory, a read of the disk where it went to the page file.
+/// Mirroring title memory reads a couple of hundred MB of it every frame,
+/// and the frame after a crash in the world reads them all again — one run's
+/// stall dump (`data/stalls.log`) has 300,000-570,000 faults and 50-250 MB
+/// read in a single 0.3-1.3 s frame, charged to "preparing submissions".
+/// A hard floor under the working set stops the trimming of what is used
+/// (`QUOTA_LIMITS_HARDWS_MIN_ENABLE`), and with it most of that re-reading.
+///
+/// `SHADEX_WORKING_SET_MB` names the floor (0: nothing set, the system's
+/// own). It defaults to an eighth of the machine's memory, within 1-8 GiB.
+/// Setting it needs `SE_INCREASE_QUOTA_NAME`; where the process has no such
+/// privilege the call is refused and the run goes on as before.
+pub fn keep_pages_resident() {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const LEAST: usize = 1 << 30;
+    const MOST: usize = 8 << 30;
+    let named = std::env::var("SHADEX_WORKING_SET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    if named == Some(0) {
+        return;
+    }
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    // SAFETY: a plain query of the machine's memory, into a structure of the
+    // size it names.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return;
+    }
+    let floor_mb = match named {
+        Some(mb) => mb,
+        None => (status.ullTotalPhys >> 20) / 8,
+    };
+    let floor = ((floor_mb as usize) << 20).clamp(LEAST, MOST);
+    let process = unsafe { GetCurrentProcess() };
+    let (mut lowest, mut highest, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: our own process; the three are written by the call.
+    if unsafe { GetProcessWorkingSetSizeEx(process, &mut lowest, &mut highest, &mut flags) } == 0 {
+        return;
+    }
+    let smallest = lowest.max(floor);
+    let largest = highest.max(smallest);
+    // SAFETY: as above; a floor under the working set, the maximum's own
+    // rule (hard or not) as the process had it.
+    let set = unsafe {
+        SetProcessWorkingSetSizeEx(
+            process,
+            smallest,
+            largest,
+            (flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) | QUOTA_LIMITS_HARDWS_MIN_ENABLE,
+        )
+    };
+    if set == 0 {
+        // Usually the privilege: the run goes on, nothing trimmed of ours
+        // kept any differently than the system would have it.
+        tracing::info!(
+            mb = floor >> 20,
+            error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            "working set: the floor was refused; the system's own trimming stands",
+        );
+        return;
+    }
+    tracing::info!(mb = floor >> 20, "working set: at least this much of the process kept in memory (SHADEX_WORKING_SET_MB)");
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;

@@ -259,6 +259,10 @@ pub fn run(
     shadex_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     shadex_hle::modules::kernel::report_host_aborts();
     shadex_hle::runtime::use_console_timers();
+    // What the process keeps reading stays in memory (a floor under the
+    // working set): the frames after a crash in the world spent 0.3-1.3 s
+    // reading title memory again that had been trimmed out of it.
+    shadex_hle::runtime::keep_pages_resident();
     // Every thread's stack when the title stops for good (the stall observer).
     shadex_hle::modules::d3d12x::stacks_at_stall(shadex_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
