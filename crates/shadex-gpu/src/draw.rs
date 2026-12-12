@@ -1674,6 +1674,21 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// The draws and dispatches that asked for their input, vertex and index
+/// buffers since the last frame line, and how many of those had to record
+/// the views again (`SHADEX_RECORD_TIMES`'s line: a re-record a draw is a
+/// vertex stream re-set per draw, which the driver charges for).
+static INPUT_CALLS: AtomicU64 = AtomicU64::new(0);
+static INPUT_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// Per frame since the last ask: input asks and the re-records among them.
+pub(crate) fn input_stats(frames: f64) -> (f64, f64) {
+    let calls = INPUT_CALLS.swap(0, Ordering::Relaxed) as f64;
+    let records = INPUT_RECORDS.swap(0, Ordering::Relaxed) as f64;
+    let frames = frames.max(1.0);
+    (calls / frames, records / frames)
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -3451,6 +3466,7 @@ impl State {
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
+        INPUT_CALLS.fetch_add(1, Ordering::Relaxed);
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -3467,6 +3483,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
         if !vertex_stands {
+            INPUT_RECORDS.fetch_add(1, Ordering::Relaxed);
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);
             // Whether every slot the layout reads got its host copy (one
@@ -4590,7 +4607,7 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => crate::list::driver(|| unsafe { list.list.Dispatch(x, y, z) }),
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -6830,10 +6847,10 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
+            crate::list::driver(|| unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
-            };
+            });
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7141,7 +7158,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
+            crate::list::driver(|| unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(
                         crate::indirect::expand_rect_vertices(indices),
@@ -7153,7 +7170,7 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
-            };
+            });
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);

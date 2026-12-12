@@ -179,10 +179,19 @@ static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// The calls the title makes a frame, one in this many timed.
 const CALL_SAMPLE: u32 = 16;
 
+/// Nanoseconds of [`CALL_NS`] spent in the driver's own recording calls
+/// ([`driver`]): the host `DrawInstanced`, `DrawIndexedInstanced`,
+/// `Dispatch` and `ExecuteIndirect` calls themselves, which the driver
+/// turns into its own commands. What [`call_cost`] takes out of the total
+/// to leave the layer's translation.
+static DRIVER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
     /// This thread's calls since the last one timed, to spread the sample
     /// over threads without a shared counter's traffic.
     static CALL_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the call under way on this thread is one of the timed ones.
+    static CALL_TIMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the recording calls are timed (`SHADEX_RECORD_TIMES=0` turns it
@@ -197,12 +206,32 @@ fn record_times() -> bool {
 }
 
 /// Milliseconds a frame the title's threads spent in our recording calls,
-/// and how many calls a frame that was, since the last ask.
-pub(crate) fn call_cost(frames: f64) -> Option<(f64, f64)> {
+/// how many calls a frame that was, and how many of those milliseconds were
+/// the driver's own calls ([`driver`]) rather than the layer's translation,
+/// since the last ask.
+pub(crate) fn call_cost(frames: f64) -> Option<(f64, f64, f64)> {
     let ns = CALL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
     let calls = CALLS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+    let driver = DRIVER_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
     let frames = frames.max(1.0);
-    (calls > 0.0).then(|| (ns / 1e6 / frames, calls / frames))
+    (calls > 0.0).then(|| (ns / 1e6 / frames, calls / frames, driver / 1e6 / frames))
+}
+
+/// Times the driver's own recording call inside `f`, when the call under
+/// way on this thread is one of the timed ones ([`record_times`]): its time
+/// goes to [`DRIVER_NS`] and is taken out of the layer's share.
+#[inline]
+pub(crate) fn driver<T>(f: impl FnOnce() -> T) -> T {
+    if !CALL_TIMING.with(std::cell::Cell::get) {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let out = f();
+    DRIVER_NS.fetch_add(
+        started.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
@@ -225,6 +254,9 @@ fn with_state_raw(
         n % CALL_SAMPLE == 0
     });
     let timed = timing.then(std::time::Instant::now);
+    if timed.is_some() {
+        CALL_TIMING.with(|on| on.set(true));
+    }
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,6 +265,7 @@ fn with_state_raw(
     }
     f(list, &mut guard);
     if let Some(timed) = timed {
+        CALL_TIMING.with(|on| on.set(false));
         CALL_NS.fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         CALLS.fetch_add(u64::from(CALL_SAMPLE), std::sync::atomic::Ordering::Relaxed);
     }
