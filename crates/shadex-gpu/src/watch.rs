@@ -43,6 +43,12 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Per 2 MiB chunk (`crate::shadow::cold_skip::CHUNK_PAGES` pages): the
+    /// number of the last note of a write in it, which a copy goes by to skip
+    /// chunks nothing was written in ([`crate::shadow::cold_skip`]).
+    marks: BTreeMap<usize, u64>,
+    /// Notes ever made: numbers [`Journal::marks`].
+    notes: u64,
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
@@ -52,7 +58,31 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    marks: BTreeMap::new(),
+    notes: 0,
 });
+
+impl Journal {
+    /// Notes `page` written at `asking`: the page, and its chunk's mark (the
+    /// number of this note), which a copy's skip goes by. Every insert of a
+    /// page goes through here, so no write can move a page without moving the
+    /// mark of the chunk it is in.
+    fn note(&mut self, page: usize, asking: u64) {
+        self.written.insert(page, asking);
+        self.notes += 1;
+        self.marks.insert(page / crate::shadow::cold_skip::CHUNK_PAGES, self.notes);
+    }
+
+    /// Appends `[first, last)` written `(page, asking)` entries into `out`
+    /// and, when `marks` is `Some`, the `(chunk, mark)` pairs covering them.
+    fn extend_noted(&self, first: usize, last: usize, marks: Option<&mut Vec<(usize, u64)>>, out: &mut Vec<(usize, u64)>) {
+        if let Some(marks) = marks {
+            let chunks = first / crate::shadow::cold_skip::CHUNK_PAGES..last.div_ceil(crate::shadow::cold_skip::CHUNK_PAGES);
+            marks.extend(self.marks.range(chunks).map(|(&c, &m)| (c, m)));
+        }
+        out.extend(self.written.range(first..last).map(|(&p, &w)| (p, w)));
+    }
+}
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -341,7 +371,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     let now = j.asked;
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.note(page, now);
     }
 }
 
@@ -403,32 +433,29 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
+    for i in 0..count {
+        let page = j.found[i] / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            j.note(page, now);
         }
     }
     true
 }
 
 #[inline]
-fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
-    ahead_covers(&j.ahead, first, last)
-        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    ahead_covers(&j.ahead, first, last).then(|| {
+        j.extend_noted(first, last, None, out);
+        j.ahead_asked
+    })
 }
 
 #[inline]
-fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
-    if ahead_covers(&j.ahead, first, last) {
-        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
-        Some(j.ahead_asked)
-    } else {
-        None
-    }
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
 }
 
 /// Zero-allocation check of whether any page written in `[start, end)` matches
@@ -451,24 +478,42 @@ pub(crate) fn asked_any(
 /// `None` if the memory is neither write-watched nor view memory, which is
 /// guarded.
 pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    writes_into_seen(start, end, out, None)
+}
+
+/// [`writes_into`], and with `marks` the `(chunk, mark)` pairs of
+/// `crate::shadow::cold_skip` covering the range (cleared first), for a
+/// refresh that may pass over chunks nothing was written in.
+pub(crate) fn writes_into_seen(
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, u64)>,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<u64> {
     let _zone = shadex_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     out.clear();
+    let mut marks = marks;
+    if let Some(marks) = marks.as_deref_mut() {
+        marks.clear();
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
-            return Some(asked);
+        if ahead_covers(&j.ahead, first, last) {
+            j.extend_noted(first, last, marks, out);
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if let Some(asked) = writes_ahead_into(j, first, last, out) {
-        return Some(asked);
+    if ahead_covers(&j.ahead, first, last) {
+        j.extend_noted(first, last, marks, out);
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -520,19 +565,18 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
+    for i in 0..count {
+        let page = j.found[i] / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            j.note(page, now);
         }
     }
     for page in guarded {
-        written.insert(page, now);
+        j.note(page, now);
     }
-    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    j.extend_noted(first, last, marks, out);
     Some(now)
 }
 
@@ -2715,6 +2759,8 @@ mod tests {
             ahead: vec![(10, 20), (30, 40)],
             ahead_asked: 42,
             kept: false,
+            marks: BTreeMap::new(),
+            notes: 0,
         };
         j.written.insert(12, 39);
         j.written.insert(15, 42);
@@ -2754,6 +2800,8 @@ mod tests {
             ahead: vec![(0, 4096)],
             ahead_asked: 100,
             kept: false,
+            marks: BTreeMap::new(),
+            notes: 0,
         };
         for p in (0..4096).step_by(2) {
             j.written.insert(p, if p % 64 == 0 { 100 } else { 50 });
