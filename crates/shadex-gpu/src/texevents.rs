@@ -3849,22 +3849,17 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Pipeline stage: workers own Waiting→Read (Xbox→PC detile). Submit never
     // waits on Bytes::Reading and does not steal Waiting work when the pool is
-    // live — that hitch'd the submit path (20→15). Fallback: no workers →
-    // drain still detiles so nothing is lost.
-    let waiting: Vec<Arc<Late>> = with_queue(|q| {
-        q.uploads
-            .iter()
-            .filter(|p| matches!(*p.late.state(), Bytes::Waiting))
-            .map(|p| p.late.clone())
-            .collect()
-    });
-    if TEXTURE_WORKERS_LIVE.load(Relaxed) {
-        // Re-feed any Waiting still sitting (workers may have been busy); read_late
-        // is a no-op if another worker already claimed it. No byte caps — process all.
-        for late in &waiting {
-            send_late(late);
-        }
-    } else {
+    // live — that hitch'd the submit path (20→15). Events already `send_late`;
+    // do not re-queue every Waiting each take (that duplicated channel work and
+    // burned submit CPU). Fallback: no workers → drain detiles so nothing is lost.
+    if !TEXTURE_WORKERS_LIVE.load(Relaxed) {
+        let waiting: Vec<Arc<Late>> = with_queue(|q| {
+            q.uploads
+                .iter()
+                .filter(|p| matches!(*p.late.state(), Bytes::Waiting))
+                .map(|p| p.late.clone())
+                .collect()
+        });
         for late in &waiting {
             read_late(late, true);
         }

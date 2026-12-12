@@ -1513,10 +1513,15 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// tells the feed when all are in (`shadex_gpu::heapfeed::hooked`):
 /// without all of them the heap is not fed (its buffers have host copies
 /// of their own). Call before the title runs.
-pub fn heap_events(blake3_hex: &str, base: usize) {
+///
+/// Returns an error instead of silently continuing without a fed heap: that
+/// path burns CPU on per-buffer shadows and serves stale GPU heap data.
+pub fn heap_events(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
     let Some(events) = shadex_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
-        tracing::warn!("hook: none for this build (heap events); the graphics heap is not fed");
-        return;
+        anyhow::bail!(
+            "heap events: no hooks for this build; the graphics heap would not be fed \
+             (per-buffer host shadows / stale GPU reads). Refusing to start."
+        );
     };
     let _ = TABLE.set((events, base));
     let e = &events;
@@ -1569,12 +1574,11 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         match unsafe { shadex_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
             Err(e) => {
-                tracing::warn!(
-                    "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \
-                     graphics heap is not fed (heap events)",
+                anyhow::bail!(
+                    "heap events: {name} at title+{:#x} not placed ({e}); remaining hooks were not placed \
+                     and the graphics heap would not be fed. Refusing to start.",
                     f.rva
                 );
-                return;
             }
         }
     }
@@ -1592,5 +1596,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
-    tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    tracing::info!(
+        "hook: heap events: all 17 hooks in; the title's graphics heap will be fed from title memory"
+    );
+    Ok(())
 }

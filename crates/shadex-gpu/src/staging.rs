@@ -34,6 +34,9 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Spare reusable arenas kept after trim (Vodka). Bounds host RAM from 16 MiB
+/// upload arenas without cutting in-flight copies.
+const MAX_IDLE_ARENAS: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -200,15 +203,32 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keep the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+            if Some(i) == self.current {
+                continue;
             }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
         }
         released
     }

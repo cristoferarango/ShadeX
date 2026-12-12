@@ -1005,7 +1005,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
     more: std::sync::Condvar,
 }
 
@@ -1040,19 +1040,25 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
+/// The next job from the front of the FIFO; empty batches are dropped.
+fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<Job> {
+    while let Some(front) = batches.front_mut() {
+        if let Some(job) = front.jobs.pop_front() {
+            if front.jobs.is_empty() {
+                batches.pop_front();
+            }
+            return Some(job);
+        }
+        batches.pop_front();
+    }
+    None
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -1113,14 +1119,14 @@ fn wide(jobs: Vec<Job>) {
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push_back(WideBatch { id, jobs });
     }
     workers.more.notify_all();
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
+            let foreign = queue.front().is_some_and(|b| b.id != id && !b.jobs.is_empty());
             let job = next_job(&mut queue);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);

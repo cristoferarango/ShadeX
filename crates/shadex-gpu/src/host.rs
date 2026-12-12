@@ -226,6 +226,7 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     if STARTED.load(Ordering::SeqCst) > FINISHED.load(Ordering::SeqCst) {
         return None;
     }
+    let mut spins = 0u32;
     let guard = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
         if reg_count(cur) != 0 || retire_gate_count(cur) >= RETIRE_GATE_MAX {
@@ -239,7 +240,15 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
         {
             break IdleRetireGateGuard;
         }
-        std::hint::spin_loop();
+        // Match enter_submit_guard: do not burn a core on CAS contention.
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else if spins < 256 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     };
     if STARTED.load(Ordering::SeqCst) <= FINISHED.load(Ordering::SeqCst) {
         Some(guard)

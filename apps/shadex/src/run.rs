@@ -313,7 +313,7 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
+    crate::heap_events::heap_events(&hash, image.base())?;
     // Direct 1:1 mouse camera (`SHADEX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { shadex_hle::mousehook::install(image.base()) };
