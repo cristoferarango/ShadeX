@@ -241,10 +241,13 @@ struct Machine {
     /// Every thread of the process, user and kernel.
     all_user_us: u64,
     all_kernel_us: u64,
-    /// Bytes the process read and wrote, and the faults it took.
+    /// Bytes the process read and wrote, the faults it took, and of those
+    /// the ones the layer's own read-only guards answered
+    /// ([`crate::watch::faults`]).
     read: u64,
     write: u64,
     faults: u64,
+    guard_faults: u64,
 }
 
 impl Machine {
@@ -271,6 +274,7 @@ impl Machine {
             read: self.read.saturating_sub(before.read),
             write: self.write.saturating_sub(before.write),
             faults: self.faults.saturating_sub(before.faults),
+            guard_faults: self.guard_faults.saturating_sub(before.guard_faults),
         }
     }
 
@@ -500,6 +504,7 @@ fn machine_now() -> Option<Machine> {
         read,
         write,
         faults,
+        guard_faults: crate::watch::faults(),
     })
 }
 
@@ -821,6 +826,11 @@ fn line(
              one only: the frame itself was worked on the thread that presented before (the title entering its \
              first world, or a load screen of its own)"
                 .to_owned()
+        } else if m.guard_faults > 10_000 && m.guard_faults * 2 > m.faults {
+            "most of those faults were the layer's own read-only guards on title memory, each answered by the \
+             guards' handler before the title's write went in: that is our cost in this frame, not the title's \
+             (guards: hot blocks rest unguarded, SHADEX_GUARD_HOT)"
+                .to_owned()
         } else if all >= 0.5 * took && mine < 0.25 * all {
             "other threads of the process filled it, not the one that presents: the title's frame itself was not what \
              took them"
@@ -842,11 +852,12 @@ fn line(
             "the thread that presents (id {thread}) used {mine:.1} ms of the processor in that frame ({user:.1} ms \
              of it in the title's code, {kernel:.1} ms with the kernel's: paging, the driver, the disk), every thread \
              of the process together {all:.1} ms ({:.1} cores kept busy: the title's own and ours), the process read \
-             {:.1} MB and wrote {:.1} MB and took {} faults — {verdict}",
+             {:.1} MB and wrote {:.1} MB and took {} faults ({} of them the layer's own guards) — {verdict}",
             all / took.max(0.001),
             m.read as f64 / 1e6,
             m.write as f64 / 1e6,
             m.faults,
+            m.guard_faults,
         ));
     }
     #[cfg(feature = "diagnostics")]
@@ -1021,6 +1032,7 @@ mod tests {
             read: 40_000_000,
             write: 2_000_000,
             faults: 900,
+            guard_faults: 400,
         };
         let after = super::Machine {
             self_user_us: 1_000,
@@ -1030,6 +1042,7 @@ mod tests {
             read: 30_000_000,
             write: 2_100_000,
             faults: 950,
+            guard_faults: 420,
         };
         let d = after.since(before);
         assert_eq!(d.self_user_us, 0);
@@ -1039,6 +1052,7 @@ mod tests {
         assert_eq!(d.read, 0);
         assert_eq!(d.write, 100_000);
         assert_eq!(d.faults, 50);
+        assert_eq!(d.guard_faults, 20);
         // The two sums a line divides, and what the title's own frame used.
         assert_eq!(d.mine_us(), 0);
         assert_eq!(d.all_us(), 10_000);

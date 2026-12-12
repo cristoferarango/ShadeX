@@ -2319,21 +2319,36 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// ([`CARD_CLOCK_WATCHED`]).
 ///
 /// The line is at debug, which a release build does not log, except with
-/// `SHADEX_CARD_TIMES` set ([`crate::cardzones::times`]): asked for, it is at
-/// info, so a release play.log can tell the card idle behind the submitting
-/// thread from a queue standing at a wait for the other.
+/// `SHADEX_CARD_TIMES` set ([`crate::cardzones::times`]) or
+/// `SHADEX_CARD_CLOCK=1` ([`card_clock_asked`]): asked for, it is at info, so
+/// a release play.log can tell the card idle behind the submitting thread
+/// from a queue standing at a wait for the other. `SHADEX_CARD_CLOCK` asks for
+/// this line alone, with no per-pass timestamps, so the frame it measures is
+/// the frame the title would have had.
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let figures = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - figures[0] / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    if crate::cardzones::times() {
+    if crate::cardzones::times() || card_clock_asked() {
         tracing::info!("{}", card_clock_text(figures, busy));
     } else {
         tracing::debug!("{}", card_clock_text(figures, busy));
     }
     Some(busy)
+}
+
+/// Whether `SHADEX_CARD_CLOCK` asks for [`card_clock_line`] at info on its
+/// own: `1` (or unset to nothing: only set words asks). The card's own clock
+/// is kept per frame in every build; this is only the asking for its line.
+fn card_clock_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("SHADEX_CARD_CLOCK").is_ok_and(|v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "")
+        })
+    })
 }
 
 /// [`card_clock_line`]'s words: [`CARD_CLOCK_US`]'s figures in ms per frame

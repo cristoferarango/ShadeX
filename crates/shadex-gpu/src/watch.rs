@@ -612,31 +612,43 @@ struct Guards {
 }
 
 /// How long a block the title writes again soon after it was guarded is
-/// left open (`SHADEX_GUARD_HOT=<ms>`; 20 under Wine unless set, off
-/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
-/// commit de5c6f678): a write fault that opens a block within that time of
-/// its guarding makes it rest that long unguarded. Meanwhile every
-/// guarding of a range holding it reports it written (it is not clean), so
-/// its copy takes it at every refresh: no write is missed, with no fault and
-/// no change of protection. Under Wine both cost far more than on Windows
-/// (a fault is a signal, and each protection change waits for Wine's one
-/// lock over the address space); the prologue's streaming makes thousands a
+/// left open (`SHADEX_GUARD_HOT=<ms>`; 20 ms unless `0`, which turns it
+/// off). Ported from the Darner fork (`DARNER_GUARD_HOT`, commit
+/// de5c6f678): a write fault that opens a block within that time of its
+/// guarding makes it rest that long unguarded. Meanwhile every guarding of
+/// a range holding it reports it written (it is not clean), so its copy
+/// takes it at every refresh: no write is missed, with no fault and no
+/// change of protection. Under Wine both cost far more than on Windows (a
+/// fault is a signal, and each protection change waits for Wine's one lock
+/// over the address space); the prologue's streaming makes thousands a
 /// second. Measured there (RTX 5070 Ti, Proton): frames over 70 ms 331 ->
 /// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
 /// but cost 1.4 fps.
+///
+/// On Windows it was off, on the count that a fault is cheap there. A run's
+/// own figures say otherwise: one 736 ms frame took 515,171 faults with only
+/// 1.8 cores busy — 2.6 us of the process's time each — and the world's
+/// writes are exactly what these guards sit on. So it is 20 ms by default
+/// here too; `SHADEX_GUARD_HOT=0` turns it off.
 fn hot() -> Option<std::time::Duration> {
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
         let given = std::env::var("SHADEX_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
+        let ms = given.unwrap_or(20.0);
         let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
         tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
         keep
     })
+}
+
+/// The write faults the guards answered since the start, in every build: what
+/// the title's own threads paid to write pages the copy watches, so a stalled
+/// frame can say whether the cost was ours or the title's (`crate::hitch`).
+pub(crate) static FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FAULTS`] now.
+pub(crate) fn faults() -> u64 {
+    FAULTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -2000,6 +2012,7 @@ fn install() {
         let observed = unobserve(at, at + 1);
         if open(&mut g, at, at + 1) {
             faulted(&mut g, at / BLOCK);
+            FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The writer log takes the locks of the title's events: not
             // under the guards'.
             drop(g);
