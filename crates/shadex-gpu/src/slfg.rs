@@ -176,6 +176,17 @@ pub(crate) fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
+/// DLSS-G is actually generating frames (not just Streamline proxies live).
+/// Used by `cardmem::upscaler_on` so the 512 MiB FG room is reserved only
+/// when FG is on — not whenever Streamline is proxied with FG off.
+pub(crate) fn frame_generation_active() -> bool {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.on && s.generated > 0)
+}
+
 /// The device was handed to Streamline for frame generation (its swap chain
 /// is made through it when the presenter is made).
 pub(crate) fn ready() -> bool {
@@ -1026,7 +1037,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        // eWarnOutOfVRAM (39) still fills state on 8 GB cards — treat as OK (Vodka v0.5.4).
+        let native_most = if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            s.num_frames_to_generate_max.clamp(1, 5)
+        } else {
+            1
+        };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1127,8 +1143,16 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    // Keep FG alive on 8 GB when Streamline returns eWarnOutOfVRAM (39): state is
+    // still valid; treating it as failure made the quiet watchdog kill FG (Vodka).
+    if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
         return;
+    }
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        once!(
+            info,
+            "Streamline: slDLSSGGetState eWarnOutOfVRAM (39); keeping DLSS-G active (8 GB VRAM path)"
+        );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);

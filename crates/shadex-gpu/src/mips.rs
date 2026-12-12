@@ -1578,7 +1578,12 @@ const GOING_FRAMES: u64 = 3;
 /// multi-frame hitches; spreading relief across frames frees the card
 /// without one long stall. The hard `SHADEX_KEPT_MIPS_MB` ceiling still
 /// trims fully via [`Store::trim_to_limit`].
+/// Cap per emergency trim call. 24 MiB avoids one-frame stalls; when the card
+/// is far past target, 48 MiB catches up so copies stop bouncing to system
+/// RAM (PCIe hitch) without a multi-second thrash storm.
 const EMERGENCY_DROP_BYTES_A_TRIM: u64 = 24 << 20;
+const EMERGENCY_DROP_BYTES_WHEN_FAR: u64 = 48 << 20;
+const EMERGENCY_FAR_ASKED: u64 = 256 << 20;
 
 /// A texture of the store.
 struct Stored {
@@ -1720,9 +1725,12 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let free = heaps.saturating_sub(taken) + going;
-        emergency_budget_trim(free, asked, EMERGENCY_DROP_BYTES_A_TRIM, || {
-            self.drop_oldest(frame)
-        });
+        let cap = if asked >= EMERGENCY_FAR_ASKED {
+            EMERGENCY_DROP_BYTES_WHEN_FAR
+        } else {
+            EMERGENCY_DROP_BYTES_A_TRIM
+        };
+        emergency_budget_trim(free, asked, cap, || self.drop_oldest(frame));
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1754,6 +1762,10 @@ impl Store {
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        // 8 GB class: keep mips tiny so 4K Series X + lighting/reflections fit.
+        (None, Some(target)) if target < (9 << 30) => (target / 48).clamp(64 << 20, 128 << 20),
+        // 12 GB class: cap auto ceiling at 256 MiB (was ~400–480 via /24).
+        (None, Some(target)) if target < (13 << 30) => (target / 40).clamp(96 << 20, 256 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -1818,9 +1830,14 @@ mod kept_cap_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
+        assert_eq!(kept_limit(Some(0), None), 64 << 20); // 8 GB class clamp low
+        // ~7.5 GiB target (8 GB): /48 → ~160 → clamp 128.
+        assert_eq!(kept_limit(Some(7680 << 20), None), 128 << 20);
+        // ~10.4 GiB target (12 GB DXGI): /40 → ~266 → clamp 256.
+        assert_eq!(kept_limit(Some(10650 << 20), None), 256 << 20);
+        // Large cards (≥13 GiB target): old /24 up to 512.
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        assert_eq!(kept_limit(Some(16 << 30), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }

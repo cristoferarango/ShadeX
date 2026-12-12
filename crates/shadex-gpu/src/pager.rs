@@ -88,8 +88,10 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -166,43 +168,46 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// for one, else — when the effective card size is under 10 GiB — a third
+/// of that size (floored), else none (the title's stands). Effective size
+/// is `min(process budget, adapter dedicated)` so `--card-budget` on a
+/// larger GPU still streams like the budget under test (8 GB on 12 GB).
+/// Xbox sets console-sized stream pools (`xmem_set_stream_budgets`); Windows
+/// does not refuse past VRAM — excess pages to system RAM — so the layer
+/// must lower the title's pool or it floods the card and hitches on the bus.
 ///
-/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
-/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
-/// what it must show in that. It retries the refused loads without end
-/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
-/// which burns the CPU and leaves roads, faces and lights unloaded, and
-/// the run then ends at `shadex-image+0x2279daa`. The same card at 2200 and
-/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
-/// past its budget by some hundreds of MB, which the system places in the
-/// PC's memory. [`lower_budget`] still only ever lowers.
+/// The third is held at [`AUTO_FLOOR`] at least: below that the title retries
+/// refused loads without end (millions/min under the pager lock, #3080),
+/// burning the CPU and hitching. A little over the card budget in PC memory
+/// is smoother than starve/retry. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    // `--card-budget` (process budget) wins for "is this a small card?": an
+    // 8 GB test on a 12 GB GPU must stream like 8 GB, not like the sticker.
+    // Xbox budgets assume console RAM; Windows only sees what we lower to.
+    let effective = match (process_budget, physical) {
+        (0, p) => p,
+        (proc, 0) => proc,
+        (proc, phys) => proc.min(phys),
+    };
+    if effective == 0 || effective >= (10 << 30) {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let third = (effective / 3) & !0xFFFF;
     if third == 0 {
         return 0;
     }
+    // Floor 3200 MB: 2400 caused multi-million refusals/min on Series X 4K
+    // (CPU burn + hitch under the pager lock). A little past the card goes
+    // to PC memory; endless refuse/retry is worse (#3080 / live 8 GB test).
     third.max(AUTO_FLOOR)
 }
 
 /// The least pool budget [`auto_stream_budget`] lowers the title's to
 /// (a multiple of 64 KiB).
-const AUTO_FLOOR: u64 = 2400 << 20;
+const AUTO_FLOOR: u64 = 3200 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -858,11 +863,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        backoff_refusal_spin();
         return false;
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
+        drop(g);
+        drop(t);
+        backoff_refusal_spin();
         return false;
     };
     let mut done = 0;
@@ -894,6 +904,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        backoff_refusal_spin();
         return false;
     }
     for i in 0..count {
@@ -910,7 +923,29 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    reset_refusal_spin();
     true
+}
+
+/// After this many consecutive map refusals on a thread, sleep briefly so
+/// Xbox stream retries do not burn a Windows core (Vodka #3746 / city hitch).
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+thread_local! {
+    static REFUSAL_STREAK: Cell<u32> = const { Cell::new(0) };
+}
+
+fn reset_refusal_spin() {
+    REFUSAL_STREAK.set(0);
+}
+
+fn backoff_refusal_spin() {
+    let streak = REFUSAL_STREAK.get().saturating_add(1);
+    REFUSAL_STREAK.set(streak);
+    if streak > REFUSAL_SPIN_THRESHOLD {
+        std::thread::sleep(REFUSAL_BACKOFF);
+    }
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -972,6 +1007,8 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    // Memory returned: clear refusal streak so the next alloc is not delayed.
+    reset_refusal_spin();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1476,26 +1513,21 @@ mod tests {
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        // A third under the floor is raised to it: a 6 GB card's process
-        // budget (5226 MB) would give 1742 MB, which the title cannot fit
-        // in (#3080); an asked-for budget under it still stands.
+        // No ask: third of min(process, physical), floored — 8 GiB third < floor.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
+        // A 6 GB card's process budget would give ~2 GiB; floor keeps Series X alive (#3080).
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
+        // `--card-budget` on a large GPU: process budget decides (8 GB test on 16 GB).
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), AUTO_FLOOR);
+        // At/above 10 GiB effective, or unknown: leave the title's budget.
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0), AUTO_FLOOR);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

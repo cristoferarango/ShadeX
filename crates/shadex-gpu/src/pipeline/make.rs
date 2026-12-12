@@ -2038,6 +2038,11 @@ pub fn input_given_at() -> Option<Instant> {
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// World-load phases finished: post-load pacing (texture drain) may run.
+pub(crate) fn phases_done() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);

@@ -105,6 +105,9 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
+/// Soft per-frame drain cap on tight VRAM after world load (Larp #2457):
+/// spreads MakeResident bursts so one submit is not a 250+ ms hitch.
+const DRAIN_PACE: u64 = 32 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -3657,32 +3660,48 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // Every upload that waits has its bytes before it leaves the queue,
-    // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+    // Ready uploads leave now; Waiting ones the drain may read without blocking.
+    // Never wait on Bytes::Reading (texture thread owns that) — that wait was a
+    // submit-thread hitch (20→15 dips). Leave Reading for the next drain.
+    let waiting: Vec<Arc<Late>> = with_queue(|q| {
+        q.uploads
+            .iter()
+            .filter(|p| matches!(*p.late.state(), Bytes::Waiting))
+            .map(|p| p.late.clone())
+            .collect()
+    });
+    for late in &waiting {
+        read_late(late, true);
+    }
+    let pace = crate::cardmem::tight_budget() && crate::pipeline::make::phases_done();
+    let (pending, mirrors, unbind) = with_queue(|q| {
+        if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            return None;
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+        // Prefix of Ready uploads only; stop at the first still Waiting/Reading.
+        let mut n = 0usize;
+        let mut bytes = 0u64;
+        for p in &q.uploads {
+            if !matches!(*p.late.state(), Bytes::Read(..)) {
+                break;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+            let sz = p.late.shape.size as u64;
+            if pace && n > 0 && bytes.saturating_add(sz) > DRAIN_PACE {
+                break;
             }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
-        });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+            bytes = bytes.saturating_add(sz);
+            n += 1;
         }
-    };
+        let uploads = if n > 0 {
+            let taken: Vec<_> = q.uploads.drain(..n).collect();
+            q.bytes = q.bytes.saturating_sub(bytes.min(q.bytes));
+            taken
+        } else {
+            Vec::new()
+        };
+        // Mirrors/unbind always drain (slot flips must not starve).
+        Some((uploads, std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind)))
+    })?;
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]

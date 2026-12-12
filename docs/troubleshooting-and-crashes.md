@@ -1,4 +1,4 @@
-﻿﻿# Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
+﻿# Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
 Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `ShadeX\logs\play.log` and `ShadeX\data\7952987A\crashes.log`.
 
@@ -121,7 +121,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
 ### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
-- **Cause:** On cards whose DXGI local budget is under 10 GiB, shadex automatically enables shared memory for the render-target alias pool (`SHADEX_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/ShadeX/shadex/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/ShadeX/shadex/pull/4307)).
+- **Cause:** On cards whose DXGI local budget is under 13 GiB, shadex automatically enables shared memory for the render-target alias pool (`SHADEX_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM (covers 12 GB cards whose DXGI budget is ~10.4–11.5 GiB — needed for Series X 4K). Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/ShadeX/shadex/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/ShadeX/shadex/pull/4307)).
 - **Workaround:** Set `SHADEX_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens

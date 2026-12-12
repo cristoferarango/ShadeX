@@ -974,7 +974,7 @@ mod catalog;
 mod created;
 pub(crate) mod host;
 mod known;
-mod make;
+pub(crate) mod make;
 mod manifest;
 pub(crate) mod samplers;
 

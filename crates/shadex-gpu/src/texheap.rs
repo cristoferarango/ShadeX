@@ -72,13 +72,31 @@ pub(crate) const BLOCK: u64 = 64 << 20;
 /// 820 MB. Half the size leaves half as much stranded in a heap with one
 /// texture left, and lets a heap empty twice as soon.
 pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
-/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
-const SMALL_CARD: u64 = 10 << 30;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`]. Aligned with
+/// [`crate::cardmem`] `SHARE_UNDER` (13 GiB) so 8–12 GB GPUs get compact
+/// blocks for Series X 4K without stranded free space in 64 MiB heaps.
+const SMALL_CARD: u64 = 13 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown, the default).
 pub(crate) fn block_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+    select_block_size(None, false, dedicated)
+}
+
+/// Block size: `SHADEX_TEX_BLOCK_MB` (8–256), else compact when
+/// [`crate::cardmem::tight_budget`] or dedicated &lt; [`SMALL_CARD`] (Vodka).
+fn select_block_size(override_mb: Option<&str>, tight_budget: bool, dedicated: u64) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    if tight_budget || (dedicated != 0 && dedicated < SMALL_CARD) {
+        SMALL_CARD_BLOCK
+    } else {
+        BLOCK
+    }
 }
 
 /// The heap size chosen at the allocator's making ([`block_for`]).
@@ -100,6 +118,9 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    // Budget before OnceLock init: avoid re-entrancy through cardmem → texheap.
+    let override_mb = std::env::var("SHADEX_TEX_BLOCK_MB").ok();
+    let tight = crate::cardmem::tight_budget();
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -109,7 +130,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
-                    let block = block_for(dedicated);
+                    let block = match (override_mb.as_deref(), tight) {
+                        (None, false) => block_for(dedicated),
+                        (over, tight) => select_block_size(over, tight, dedicated),
+                    };
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     shadex_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
@@ -225,8 +249,12 @@ mod tests {
     fn small_cards_get_smaller_heaps() {
         assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
         assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
-        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(12 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(13 << 30), BLOCK);
         assert_eq!(block_for(0), BLOCK);
+        assert_eq!(select_block_size(None, true, 24 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(select_block_size(Some("48"), false, 24 << 30), 48 << 20);
+        assert_eq!(select_block_size(Some("7"), false, 24 << 30), BLOCK);
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
 }

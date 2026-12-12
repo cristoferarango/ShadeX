@@ -63,6 +63,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// How long a Card spare may sit fully empty before trim under pressure (Vodka).
+const SPARE_IDLE_MS: u64 = 5_000;
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -98,6 +100,8 @@ impl Kind {
 struct Heap<T = ID3D12Heap> {
     heap: T,
     free: Free,
+    /// When this Card heap became fully empty (spare). Cleared on take.
+    empty_since: Option<u64>,
 }
 
 impl<T> Heap<T> {
@@ -261,6 +265,7 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
@@ -346,6 +351,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -382,20 +388,49 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
+        if !h.empty() {
+            h.empty_since = None;
+            return;
         }
+        // Mark Card spare idle time; trim_idle_card_spare may release it later.
+        if kind == Kind::Card as usize {
+            h.empty_since = Some(crate::host::now_ms());
+        }
+        let other_empty = pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        if other_empty { pool.heaps[heap].take() } else { None }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    release_heap(kind, released);
+}
+
+fn release_heap(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Under tight VRAM pressure, release a Card spare that has been empty for
+/// [`SPARE_IDLE_MS`] (Vodka / Larp #4650 path for 8 GB).
+pub(crate) fn trim_idle_card_spare() {
+    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    release_heap(Kind::Card as usize, released);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -669,7 +704,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP), empty_since: None })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -818,5 +853,13 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn trim_requires_a_continuously_empty_spare() {
+        assert!(!spare_idle(None, 20_000));
+        assert!(!spare_idle(Some(1_000), 999));
+        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
+        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
     }
 }

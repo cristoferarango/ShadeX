@@ -116,10 +116,12 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: the budget less a margin, at
+    /// least [`MARGIN_LEAST`]. On 8 GB-class budgets (&lt; 9 GiB) the margin is
+    /// a sixteenth so Series X 4K + FG keeps headroom instead of spilling.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        let part = if self.budget < (9 << 30) { self.budget / 16 } else { self.budget / 32 };
+        self.budget.saturating_sub(part.max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -309,7 +311,9 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
-const RAISE_FRAMES: u32 = 8;
+// Raise faster under refusals: 8 frames left Series X 4K on 8 GB thrashing
+// the pager (millions of retries) before far mips thinned. 4 ≈ 130 ms @30.
+const RAISE_FRAMES: u32 = 4;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -434,26 +438,61 @@ pub fn texture_drop_status() -> String {
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// target. On a tight budget (8–12 GB) leave 256 MiB under the target for
+/// Series X 4K RTs + FG. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let room = if tight_budget() { f.target().saturating_sub(256 << 20) } else { f.target() };
+    f.used + grown + bytes <= room
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under [`placement_cap`]. Copies are made as the world loads, before its
+/// textures and targets are on the card: the fifth is theirs. With no
+/// figures, it may. What was allowed since the frame's look is counted with
+/// the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= placement_cap(f.budget, upscaler_on());
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// What the copies leave on a card under [`SHARE_UNDER`] for frame
+/// generation (and its input copies / NGX), past four fifths of the budget.
+/// Port of Vodka/Larp: without this, 8 GB cards fill during FG and spill.
+const UPSCALER_ROOM: u64 = 512 << 20;
+
+/// Four fifths of the budget, less [`UPSCALER_ROOM`] when FG is on and the
+/// budget is under [`SHARE_UNDER`]. Past the budget the system pages and the
+/// device is removed — so on 8 GB Series X 4K the room is reserved first.
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    let cap = budget / 10 * 8;
+    if upscaler && budget < SHARE_UNDER {
+        cap.saturating_sub(UPSCALER_ROOM)
+    } else {
+        cap
+    }
+}
+
+/// Frame generation is on and takes unnamed card memory (Vodka: RR or
+/// `generated_each`; ShadeX has no RR yet — Streamline only when generating).
+fn upscaler_on() -> bool {
+    crate::dlssfg::generated_each() > 0 || crate::slfg::frame_generation_active()
+}
+
+/// Whether the card's DXGI budget is under [`SHARE_UNDER`] (8–12 GB class),
+/// independent of `SHADEX_ALIAS_SHARE`. Used for compact heaps / early trim.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -475,11 +514,11 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// Whether the small host copies are packed into heaps they share
-/// (`crate::copyheaps`): on an AMD card whose budget is under
-/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
-/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
-/// cards make each copy committed. `SHADEX_PACK_COPIES=1` or `0` says it for
-/// the run, whatever the card.
+/// (`crate::copyheaps`): on Windows ([`packs_on`]) when the budget is under
+/// [`SHARE_UNDER`]. AMD pads each committed buffer to ≥256 KiB (largest
+/// measured win); NVIDIA still wastes 64 KiB alignment on many tiny copies,
+/// which matters for Series X 4K on 12 GB. Packing saves memory and nothing
+/// else. `SHADEX_PACK_COPIES=1` or `0` says it for the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("SHADEX_PACK_COPIES").as_deref() {
@@ -493,24 +532,22 @@ pub(crate) fn pack_copies() -> bool {
     ASKED.unwrap_or_else(|| match BY_CARD.get() {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| {
-                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
-            })
+            *BY_CARD.get_or_init(|| packs_on(crate::host::on_wine(), f.budget))
         }),
     })
 }
 
-/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
-/// vkd3d-proton, whose small committed buffers were not measured, so there
-/// each copy stays committed (`SHADEX_PACK_COPIES=1` still packs them).
-fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+/// [`pack_copies`]' rule by the card: budget under [`SHARE_UNDER`], on
+/// Windows' own driver. Under Wine the calls go to vkd3d-proton, whose small
+/// committed buffers were not measured, so there each copy stays committed
+/// (`SHADEX_PACK_COPIES=1` still packs them).
+fn packs_on(wine: bool, budget: u64) -> bool {
+    !wine && budget < SHARE_UNDER
 }
 
 /// Parses `SHADEX_ALIAS_SHARE` using the shared switch words (case-insensitive,
 /// surrounding whitespace ignored). Blank or unrecognised values return `None`
-/// so the automatic `< 10 GiB` budget rule applies.
+/// so the automatic `< SHARE_UNDER` budget rule applies.
 fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     match shadex_core::switch::word_in("SHADEX_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
         Some("1" | "true" | "on" | "yes") => Some(true),
@@ -520,10 +557,14 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]).
+///
+/// Was 10 GiB: 12 GB cards (DXGI budget ~10.4–11.5 GiB) skipped sharing and
+/// Series X at 4K spilled ~1.4 GiB past the budget → ~16 FPS. Raising to 13 GiB
+/// turns sharing on for those cards (~1–1.5 GiB saved; measured with
+/// `SHADEX_ALIAS_SHARE=1` on 12 GB Series X with no picture change). Cards with
+/// more room still keep a host copy each. Override with `SHADEX_ALIAS_SHARE`.
+const SHARE_UNDER: u64 = 13 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -610,26 +651,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+    fn copies_are_packed_when_the_budget_is_short() {
         let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
-        assert!(packs_on(true, false, gb(6) + (512 << 20)));
-        assert!(packs_on(true, false, gb(10) - 1));
-        // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(10)));
-        assert!(!packs_on(true, false, gb(15)));
-        assert!(!packs_on(false, false, gb(6)));
-        assert!(!packs_on(false, false, gb(23)));
+        // 8 GB and 12 GB class budgets (DXGI ~6.5–11.5 GiB): packed on Windows.
+        assert!(packs_on(false, gb(6) + (512 << 20)));
+        assert!(packs_on(false, gb(10) - 1));
+        assert!(packs_on(false, gb(11)));
+        assert!(packs_on(false, SHARE_UNDER - 1));
+        // At/above SHARE_UNDER: committed copies as before.
+        assert!(!packs_on(false, SHARE_UNDER));
+        assert!(!packs_on(false, gb(15)));
+        assert!(!packs_on(false, gb(23)));
+    }
+
+    #[test]
+    fn share_under_covers_twelve_gib_card_budgets() {
+        // DXGI local budget on a 12 GB card is typically ~10.4–11.5 GiB, not the
+        // sticker size. Old SHARE_UNDER (10 GiB) skipped alias sharing there and
+        // Series X 4K spilled VRAM; 13 GiB turns sharing on for that class
+        // (sticker 12 GiB is also under the threshold).
+        assert!(11 << 30 < SHARE_UNDER);
+        assert!(10 << 30 < SHARE_UNDER);
+        assert!((12 << 30) < SHARE_UNDER);
+        assert_eq!(SHARE_UNDER, 13 << 30);
     }
 
     #[test]
     fn copies_are_not_packed_by_default_under_wine() {
         let gb = |n: u64| n << 30;
-        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
-        // as before.
-        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(10) - 1));
-        assert!(!packs_on(false, true, gb(6)));
+        // Under vkd3d-proton packing was not measured: stay committed unless
+        // SHADEX_PACK_COPIES=1.
+        assert!(!packs_on(true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, gb(10) - 1));
+        assert!(!packs_on(true, gb(11)));
     }
 
     #[test]
@@ -693,14 +747,26 @@ mod tests {
     }
 
     #[test]
-    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+    fn a_small_cards_target_leaves_headroom_for_series_x_4k() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
-        // A small budget keeps the least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
-        // A large one a thirty-second.
+        // 8 GB class (&lt; 9 GiB): sixteenth margin for 4K + FG headroom.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 16 - 1);
+        // Still at least MARGIN_LEAST on a tiny budget.
+        assert_eq!(f(2048 << 20).target(), (2048 - 160) << 20);
+        // Large cards (≥ 9 GiB): thirty-second as before.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+        assert_eq!(f(10 << 30).target(), (10 << 30) - ((10 << 30) / 32));
+    }
+
+    #[test]
+    fn placement_cap_reserves_upscaler_room_on_tight_cards() {
+        let gb = |n: u64| n << 30;
+        // No FG: four fifths.
+        assert_eq!(placement_cap(gb(8), false), gb(8) / 10 * 8);
+        // FG on 8 GB: four fifths less 512 MiB (Vodka UPSCALER_ROOM).
+        assert_eq!(placement_cap(gb(8), true), gb(8) / 10 * 8 - UPSCALER_ROOM);
+        // Large card with FG: no extra reserve (share/pack off path).
+        assert_eq!(placement_cap(gb(16), true), gb(16) / 10 * 8);
     }
 
     #[test]
