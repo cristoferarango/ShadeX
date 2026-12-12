@@ -14403,21 +14403,6 @@ impl Batch {
         } else {
             crate::vmcalls::Phase::RefreshSmall
         });
-        // The title ranges these copies read, named to the system in one go
-        // before any of them runs: each update prefetches its own span, and
-        // taken one after the other the reads come one after the other, each
-        // after the copy that asked for it. Named here, all of them are in
-        // flight when the first copy starts (`prefetch_ranges`), on one
-        // thread or on [`WIDE_FROM`] of them.
-        {
-            let mut want: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.from <= r.to)
-                .map(|r| (r.from, r.to))
-                .collect();
-            prefetch_ranges(&mut want);
-        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy (skipped when `ask_once` already covers the submission).
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
