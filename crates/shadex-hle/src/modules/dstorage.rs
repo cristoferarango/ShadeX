@@ -53,6 +53,8 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// `E_FAIL`: a request a worker could not serve at all (its work panicked).
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -691,7 +693,22 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        // A request that cannot be served must not take the worker with it:
+        // the job would never be finished, and the title would wait on that
+        // read for the rest of the run. A panic is said by `guarded` and the
+        // request is finished as failed, which is what the title can see.
+        static PANICKED: std::sync::Once = std::sync::Once::new();
+        let result = match shadex_core::threads::guarded("a direct-storage worker", || {
+            execute(&job.request, job.into.as_ref())
+        }) {
+            Some(result) => result,
+            None => {
+                PANICKED.call_once(|| {
+                    tracing::error!("dstorage: a request panicked; it is finished as failed and the worker goes on");
+                });
+                Err(E_FAIL)
+            }
+        };
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {

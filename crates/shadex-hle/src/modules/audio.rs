@@ -1346,7 +1346,11 @@ fn wake_decoder() {
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
-                    xma().pump(&mut busy);
+                    // A block that cannot be decoded must not take the decoder
+                    // with it: every XMA voice would fall silent for the rest
+                    // of the run (and nothing would say why). Said by
+                    // `guarded`, and the next pump goes on.
+                    shadex_core::threads::guarded("the XMA decoder", || xma().pump(&mut busy));
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }

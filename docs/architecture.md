@@ -28,6 +28,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 - The `shadex-hle` DirectStorage submit-capacity benchmark and the limits of its measurements are described in [the benchmark guide](dstorage-submit-benchmark.md).
 - For offline `shadex translate`, `SHADEX_HOST_MAX_WAVE=32` selects the 32-lane host path and `SHADEX_HOST_NVIDIA=1` enables NVIDIA-specific shader emission. These are translation overrides; they do not replace runtime GPU detection in `shadex-gpu` (`apps/shadex/src/translate.rs:180-190`).
 - Title-specific behavior belongs in `shadex-game` where appropriate. Profiling instrumentation is exposed through `shadex-tracy` and the corresponding build feature.
+- The threads of each part, what waits on them, and the rule that a thread which fails must not strand a wait are in [threads.md](threads.md).
 
 ## Choosing a first change
 

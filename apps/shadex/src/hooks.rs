@@ -2622,7 +2622,9 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         "settings: the update's condition is not watched: object detail distance held by a thread"
     );
     let started = std::thread::Builder::new().name("shadex-lod".to_owned()).spawn(|| loop {
-        shadex_hle::settings::lod_scale_once();
+        // A hold that panics must not take the thread with it: the object
+        // detail distance would stop being held for the rest of the run.
+        shadex_core::threads::guarded("the thread that holds object detail distance", shadex_hle::settings::lod_scale_once);
         std::thread::sleep(std::time::Duration::from_millis(500));
     });
     if let Err(error) = started {

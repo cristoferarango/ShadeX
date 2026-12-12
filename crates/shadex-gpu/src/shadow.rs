@@ -1026,6 +1026,21 @@ struct WideBatch {
     jobs: std::collections::VecDeque<Job>,
 }
 
+/// One job of a [`wide`] call, counted as done when it is dropped: the
+/// count falls even if the job panics, so the caller of [`wide`] is woken
+/// and the frame goes on.
+struct Left(Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let mut left = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1098,7 +1113,9 @@ fn workers() -> &'static Workers {
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done. The jobs copy and compare memory, and are meant not to
+/// panic; one that does is caught by [`Left`]'s count and by the job's own
+/// `guarded`, so this waits for the rest and the thread that ran it lives.
 fn wide(jobs: Vec<Job>) {
     let _zone = shadex_tracy::zone!("refreshes spread over threads");
     if jobs.len() < 2 {
@@ -1120,12 +1137,13 @@ fn wide(jobs: Vec<Job>) {
             .map(|job| {
                 let left = left.clone();
                 Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
+                    // Counted however the job ends: a panic that skipped the
+                    // count would leave the frame that spread the work waiting
+                    // for a number that never falls, which is the frame never
+                    // coming back. The panic itself is said by `guarded`, and
+                    // the kept thread lives for the next job.
+                    let _left = Left(left);
+                    shadex_core::threads::guarded("a refresh job of the shadow ranges", job);
                 }) as Job
             })
             .collect();
@@ -5385,6 +5403,32 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame that spread the work comes back even when a job panics: the
+    /// count of what is left falls with the job's [`Left`], and the panic is
+    /// caught so the kept thread lives for the next call.
+    #[test]
+    fn a_panicking_refresh_job_does_not_hold_the_frame() {
+        use std::sync::atomic::AtomicUsize;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (a, b) = (ran.clone(), ran.clone());
+        let (sent, heard) = std::sync::mpsc::channel();
+        let frame = std::thread::spawn(move || {
+            wide(vec![
+                Box::new(move || drop(a.fetch_add(1, Ordering::Relaxed))),
+                Box::new(move || {
+                    b.fetch_add(1, Ordering::Relaxed);
+                    panic!("a refresh job that cannot run");
+                }),
+                Box::new(|| {}),
+            ]);
+            let _ = sent.send(());
+        });
+        let heard = heard.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+        frame.join().expect("the frame's own thread");
+        assert!(heard, "the frame never came back from a job that panicked");
+        assert_eq!(ran.load(Ordering::Relaxed), 2, "the jobs that could run did");
+    }
 
     /// A placed copy with no first upload is never the answer: the zeroed
     /// copy stands for it, or nothing does, and it is let go in both cases.

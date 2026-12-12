@@ -227,33 +227,45 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 fn watch_values() {
     crate::host::frame_thread();
     loop {
-        {
-            let mut stands = lock(&STANDS_AT_VALUE.0);
-            while !*stands {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
-            })
+        // A pass that panics leaves the queue standing where it stood, which
+        // this thread looks at again; the thread itself lives, or a queue
+        // standing at a stored value would never be looked at again and the
+        // title would wait for it for good.
+        shadex_core::threads::guarded("the thread that watches the memory value a queue stands at", || {
+            look_at_the_value();
         });
-        if met {
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen <= 4 || seen.is_power_of_two() {
-                tracing::debug!(
-                    times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
-                );
-            }
-            release_held(false, Releaser::Watcher);
+    }
+}
+
+/// One pass of [`watch_values`]: waits for a queue to stand at a memory
+/// value, reads the value, and has the queues looked at once it is met.
+fn look_at_the_value() {
+    {
+        let mut stands = lock(&STANDS_AT_VALUE.0);
+        while !*stands {
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
         }
+    }
+    std::thread::sleep(VALUE_WATCH);
+    // Without a wait for a lock a looker holds: it looks itself.
+    let met = WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+        })
+    });
+    if met {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 4 || seen.is_power_of_two() {
+            tracing::debug!(
+                times = seen,
+                "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+            );
+        }
+        release_held(false, Releaser::Watcher);
     }
 }
 

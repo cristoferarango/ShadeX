@@ -1142,7 +1142,13 @@ fn send_late(late: &Arc<Late>) {
             let work = move || {
                 crate::host::frame_thread();
                 for late in receive {
-                    read_late(&late, false);
+                    // A texture that cannot be read must not take the worker
+                    // with it: the ones sent behind it would never be read,
+                    // and their bytes would never reach the card. Said by
+                    // `guarded`, and the next one is read.
+                    shadex_core::threads::guarded("a texture translation worker", || {
+                        read_late(&late, false);
+                    });
                 }
             };
             match std::thread::Builder::new().name(name).spawn(work) {
@@ -1168,7 +1174,19 @@ fn send_late(late: &Arc<Late>) {
     });
     let Some(pool) = pool else { return };
     let i = (pool.next.fetch_add(1, Relaxed) as usize) % pool.sends.len();
-    let _ = pool.sends[i].lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    let sent = pool.sends[i].lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if sent.is_err() {
+        // The worker behind this channel is gone (a panic it did not survive,
+        // or the channel's end): the bytes are read here, on the submitting
+        // thread, as the drain does without workers, so the texture is
+        // translated rather than lost with the worker.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            tracing::warn!("texture events: a texture worker is gone; its textures are read on the submitting thread");
+        }
+        TEXTURE_WORKERS_LIVE.store(false, Relaxed);
+        read_late(late, true);
+    }
 }
 
 struct Arena {

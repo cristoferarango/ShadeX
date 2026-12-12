@@ -1495,30 +1495,40 @@ fn feeder() {
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
-                    // SAFETY: the heartbeat of this build of the title
-                    // (`shadex_loader::watchdog_heartbeat`), an aligned
-                    // 8-byte value in its mapped data; the title only
-                    // stores times there and compares them.
-                    unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
-                    FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
-                        fed = true;
-                        if feeds_always() {
-                            tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
-                        } else {
-                            tracing::info!("title's watchdog: fed while pipelines are being made");
-                        }
+                // A pass that panics must not take the feeder with it: the
+                // title's watchdog would end the title 30 s later while
+                // pipelines are still being made, which reads as the game
+                // closing itself. Said by `guarded`, and the next pass goes on.
+                let fed_now = shadex_core::threads::guarded("the thread that feeds the title's watchdog", || {
+                    let at = HEARTBEAT.load(Ordering::Relaxed);
+                    let mut now = false;
+                    if at != 0
+                        && (WAITING.load(Ordering::Relaxed) != 0
+                            || IN_WAIT.load(Ordering::Relaxed) != 0
+                            || AT_PHASES.load(Ordering::Relaxed)
+                            || feeds_always())
+                    {
+                        // SAFETY: the heartbeat of this build of the title
+                        // (`shadex_loader::watchdog_heartbeat`), an aligned
+                        // 8-byte value in its mapped data; the title only
+                        // stores times there and compares them.
+                        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                        FEEDS.fetch_add(1, Ordering::Relaxed);
+                        now = true;
+                    }
+                    end_episode();
+                    tell_episode();
+                    now
+                })
+                .unwrap_or_default();
+                if fed_now && !fed {
+                    fed = true;
+                    if feeds_always() {
+                        tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
+                    } else {
+                        tracing::info!("title's watchdog: fed while pipelines are being made");
                     }
                 }
-                end_episode();
-                tell_episode();
             }
         });
         if let Err(e) = spawned {
@@ -2806,7 +2816,14 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            // A pipeline that cannot be made must not take the
+                            // worker with it: with one worker lost per bad
+                            // pipeline, the queue would end up made on the
+                            // title's own thread (a stutter per draw). Said by
+                            // `guarded`; the waiters time out as they would
+                            // for a maker that left, and the pipeline is made
+                            // by the draw that waits on it.
+                            shadex_core::threads::guarded("a pipeline worker", || p.make());
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself

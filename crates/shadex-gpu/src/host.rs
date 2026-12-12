@@ -1744,7 +1744,13 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
-                    drop(batch);
+                    // A release that panics must not end the reaper: the
+                    // bounded channel would fill and a landing that hands it
+                    // what waited would wait for good. Said, and the next
+                    // batch goes on.
+                    shadex_core::threads::guarded("the thread that releases what waited for submissions", || {
+                        drop(batch);
+                    });
                     if bytes != 0 {
                         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                     }
@@ -7556,7 +7562,13 @@ fn lander() {
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
-            crate::list::recycle(lists, &order);
+            // A list that cannot be reset must not take the thread with it:
+            // the next landings would pile up behind it and the flights they
+            // hold would never be given back (the title stops, once the card's
+            // memory is all held). Said by `guarded`, and the lander goes on.
+            shadex_core::threads::guarded("the thread that resets landed lists", || {
+                crate::list::recycle(lists, &order);
+            });
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
@@ -7577,7 +7589,12 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = shadex_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        // A pass that panics leaves the queues as they were, which the next
+        // poke looks at again; the thread itself lives, or no poke would ever
+        // be answered again.
+        shadex_core::threads::guarded("the thread that looks at queues after a landing", || {
+            crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        });
     }
 }
 
@@ -7705,7 +7722,19 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                // A landing that panics must not take the thread with it: the
+                // line would stay `settling` and every settle would wait for a
+                // notice that never comes (a frozen title, with no crash).
+                // The line is let go by `landing_left` and the thread lands
+                // the next one; what this landing held in hand stays counted
+                // as late until the run ends.
+                if shadex_core::threads::caught("the thread that lands flights", || {
+                    host.relay_land(items, &mut fetch);
+                }) {
+                    landing_left();
+                }
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -7721,6 +7750,21 @@ fn relay_worker() {
             }
         }
     }
+}
+
+/// After a landing that panicked ([`relay_worker`]): the line is let go, so
+/// that no settle waits for a notice a thread that is not coming back would
+/// have made. What that landing had in hand stays counted as late, and what
+/// it left undone is left undone: a freeze is not the price of it.
+fn landing_left() {
+    {
+        let mut line = line();
+        line.settling = false;
+        line.in_hand.clear();
+        line.poke = true;
+    }
+    LINE_MOVED.notify_all();
+    LINE_LANDED.notify_all();
 }
 
 /// [`late`]: what shaders wrote to the declared ranges `back` of copies

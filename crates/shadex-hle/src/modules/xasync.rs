@@ -28,6 +28,9 @@ pub const PROVIDER: Guid = Guid {
 
 pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
+/// What a block is completed with when its work panicked: it is finished
+/// rather than left for a wait that would never end.
+pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
@@ -311,7 +314,12 @@ impl Port {
                     match worker.take(1000, || false) {
                         Some(task) => {
                             let canceled = task.is_canceled();
-                            task.run(canceled);
+                            // A task that panics must not end the port: the
+                            // tasks queued behind it would never run, and the
+                            // title would wait for them.
+                            shadex_core::threads::guarded("a serialized port of the title's tasks", || {
+                                task.run(canceled);
+                            });
                         }
                         None if Arc::strong_count(&worker) == 1 => break,
                         None => {}
@@ -429,7 +437,9 @@ impl Pool {
             drop(state);
             if let Some(task) = task {
                 let canceled = task.is_canceled();
-                task.run(canceled);
+                // As the serialized port: a task that panics must not end the
+                // pool's worker, or the tasks behind it would never run.
+                shadex_core::threads::guarded("a worker of the title's task pool", || task.run(canceled));
             }
             state = lock(&self.state);
         }
@@ -484,11 +494,15 @@ impl Queue {
             std::thread::spawn(move || {
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
+                // A delayed task that panics is said and let go: the thread is
+                // spent anyway, and nothing waits on it but its own task.
+                shadex_core::threads::guarded("a delayed task of the title", || {
+                    if queue.accounting.wait_delay(deadline) {
+                        scheduled.run(true);
+                    } else if let Err(scheduled) = queue.deliver(port, scheduled) {
+                        scheduled.run(true);
+                    }
+                });
             });
         }
         S_OK
@@ -1172,7 +1186,17 @@ pub fn pending_with(
                     shadex_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
+                    // Work that panics still completes the block: the title's
+                    // `XAsyncGetStatus(wait=true)` would otherwise wait for a
+                    // completion that is never made (a frozen load). It is
+                    // said, and the block is completed as failed.
+                    let result = match shadex_core::threads::guarded("asynchronous work of the title", || {
+                        work.map_or(Err(E_ABORT), |work| work())
+                    }) {
+                        Some(result) => result,
+                        None if worker_state.cleaned.load(Ordering::Acquire) => return,
+                        None => Err(E_FAIL),
+                    };
                     if worker_state.cleaned.load(Ordering::Acquire) {
                         return;
                     }
