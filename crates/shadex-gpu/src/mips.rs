@@ -1884,6 +1884,14 @@ pub(crate) fn submission() {
     }
 }
 
+/// Trims the kept textures now, outside the per-frame check: for a caller
+/// that found the card out of room and asks everything holding what nothing
+/// names any more to give it back (`crate::cardmem::reclaim`). The frame's
+/// check still stands, so the next submission does not trim twice.
+pub(crate) fn reclaim() {
+    trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+}
+
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,

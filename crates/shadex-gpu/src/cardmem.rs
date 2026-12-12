@@ -495,6 +495,42 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
+/// Asks everything that holds card memory nothing names any more to give it
+/// back, in the order of the classes: the kept mip textures (a cache), the
+/// upload staging arenas of the feed and of the host copies, and an idle Card
+/// buffer-heap spare. Called where the card is at its target and a pool is
+/// about to refuse an object, so a title that is merely tight keeps its
+/// objects on the card instead of being served from title memory.
+pub(crate) fn reclaim() {
+    crate::mips::reclaim();
+    let finished = crate::host::finished();
+    let now = crate::host::now_ms();
+    crate::shadow::trim_uploads(finished, now);
+    crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_idle_card_spare();
+}
+
+/// [`reclaim`] while the card's use stands at its target, at most every
+/// [`RECLAIM_MS`]: what the callers that are about to ask for memory call,
+/// so the ask does not pay for the sweep when there is room. A trim under the
+/// limit drops nothing, so the sweep is cheap when the pools are already lean.
+pub(crate) fn reclaim_if_leaning() {
+    const RECLAIM_MS: u64 = 16;
+    let Some(f) = figures() else { return };
+    if f.used < f.target() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last.saturating_add(RECLAIM_MS)
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    reclaim();
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,

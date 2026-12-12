@@ -447,11 +447,16 @@ fn enter_submit_guard() -> ActiveGuard {
         {
             break (cur & REG_TOKEN_MASK) + 1;
         }
+        // Lost the CAS to another submitter: do not burn a core on it.
+        // Same three tiers as the retire gate above: on an oversubscribed
+        // machine `yield_now` alone keeps every core runnable, so park.
         spins = spins.saturating_add(1);
         if spins < 64 {
             std::hint::spin_loop();
-        } else {
+        } else if spins < 256 {
             std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
     };
     let guard = ActiveGuard { token: Some(token) };

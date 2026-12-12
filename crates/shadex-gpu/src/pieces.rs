@@ -322,6 +322,11 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// A buffer could not be had since the last look (the card's memory, or a
+/// run of free slots): the next [`make`] asks the pools that hold what
+/// nothing names any more to give it back before asking the card again.
+static REFUSED_SINCE: AtomicBool = AtomicBool::new(false);
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -408,6 +413,7 @@ impl State {
         }
         let Some(slot) = self.free_slots(slots) else {
             add(NO_SLOT, 1);
+            REFUSED_SINCE.store(true, Ordering::Relaxed);
             said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
@@ -437,6 +443,7 @@ impl State {
         };
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
+            REFUSED_SINCE.store(true, Ordering::Relaxed);
             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
@@ -686,6 +693,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
+    // A buffer that cannot be had is served from title memory: before asking,
+    // give back what nothing names any more. A refusal since the last look is
+    // answered by a sweep at once; otherwise only while the card stands at
+    // its target, so an ask with room pays nothing.
+    if REFUSED_SINCE.swap(false, Ordering::Relaxed) {
+        crate::cardmem::reclaim();
+    } else {
+        crate::cardmem::reclaim_if_leaning();
+    }
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
