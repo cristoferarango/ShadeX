@@ -1153,12 +1153,48 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     }
 }
 
+/// The title's global illumination field (`global_illumination_quality`).
+const GLOBAL_ILLUMINATION_AT: usize = 0x4a8;
+
+/// The highest level this title can hold for global illumination (its
+/// `high`, 2).
+const GLOBAL_ILLUMINATION_HIGHEST: f64 = 2.0;
+
+/// The value to actually write for an option: `v` itself, except where this
+/// title is known to break at a value its own menu still offers.
+///
+/// **Global illumination `ultra` (3).** The level draws triangle artifacts
+/// over cars and speckles over the road: the project has it in its own
+/// recommended settings (`settings::recommend`, "v1.3.0 release notes:
+/// triangle artifacts on cars at ultra"), and it was reproduced on this
+/// machine on 2026-12-12 on an RTX 5070 in a 21:9 window, three minutes
+/// after the value went to `ultra` and gone again once it went back. `high`
+/// is the level that draws, and it is still the ray-traced global
+/// illumination asked for. Said once per run.
+fn sane(target: Target, v: f64) -> f64 {
+    if let Target::Field { at, .. } = target {
+        if at == GLOBAL_ILLUMINATION_AT && v > GLOBAL_ILLUMINATION_HIGHEST {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "settings: global illumination at ultra or above draws triangle artifacts on cars and \
+                     speckles over the road (the project's own v1.3.0 notes); held at high, which still draws \
+                     the ray-traced global illumination"
+                );
+            });
+            return GLOBAL_ILLUMINATION_HIGHEST;
+        }
+    }
+    v
+}
+
 /// Puts an option's value into a settings block; nothing for one of the
 /// layer's own options.
 ///
 /// # Safety
 /// As [`write`].
 unsafe fn put(block: *mut u8, target: Target, v: f64) {
+    let v = sane(target, v);
     // SAFETY: the caller's block; the offsets lie inside it (the table).
     unsafe {
         match target {
@@ -1436,9 +1472,28 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
-        test_globals,
+        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, sane,
+        state, test_globals,
     };
+
+    /// `ultra` on global illumination draws triangle artifacts on cars (the
+    /// project's own v1.3.0 notes, reproduced on 2026-12-12): the value is
+    /// held at `high`, and nothing else is touched.
+    #[test]
+    fn global_illumination_ultra_is_held_at_high() {
+        let gi = SETTINGS.iter().find(|s| s.key == "global_illumination_quality").unwrap();
+        let Target::Field { at, kind } = gi.target else { panic!("a field") };
+        // The title's `high` (2) and `ultra` (3).
+        assert_eq!(sane(gi.target, 2.0), 2.0);
+        assert_eq!(sane(gi.target, 3.0), 2.0, "ultra is held at high");
+        assert_eq!(sane(gi.target, 9.0), 2.0, "and above it too");
+        // Every other field keeps the value it was given.
+        let lighting = SETTINGS.iter().find(|s| s.key == "lighting_quality").unwrap();
+        assert_eq!(sane(lighting.target, 3.0), 3.0, "ultra on lighting is fine");
+        // And so does this one below high.
+        assert_eq!(sane(gi.target, 1.0), 1.0);
+        let _ = (at, kind);
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
