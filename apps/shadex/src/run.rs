@@ -302,6 +302,9 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { shadex_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    // The title's turn-rate clamp, removed so fast turns keep honest motion
+    // vectors for the upscaler and frame generation (SHADEX_TURN_LIMIT=1).
+    crate::hooks::turn_limit(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { shadex_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };

@@ -245,6 +245,13 @@ fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
         shadex_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        // The mouse's counts gathered off this window's once-a-frame pump: a
+        // report that arrives just after the pump would otherwise wait a whole
+        // frame, and two either side of it land as one double turn
+        // ([`crate::rawmouse`]).
+        if super::gameinput::mouse::mnk_enabled() {
+            crate::rawmouse::start();
+        }
     }
     if hwnd.is_null() {
         return;

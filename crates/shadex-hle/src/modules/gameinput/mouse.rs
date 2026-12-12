@@ -2621,6 +2621,12 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     if hwnd == 0 || !mnk_enabled() {
         return false;
     }
+    // The dedicated raw-input thread owns the registration while it is up
+    // ([`crate::rawmouse`]): retargeting the mouse to the title's window here
+    // would hand the packets back to its once-a-frame pump.
+    if crate::rawmouse::active() {
+        return true;
+    }
     let _ = load_config();
     let raw_hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     let outcome = {
@@ -2783,6 +2789,11 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             return false;
         }
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The mouse is about to be read: take its counts off the title's
+        // once-a-frame pump now if that has not happened yet (a player who
+        // switched to keyboard and mouse during the session, or a window made
+        // before [`register_raw_mouse_for`] ran).
+        crate::rawmouse::start();
         if !register_raw_mouse_for(target) {
             return false;
         }
@@ -3274,32 +3285,70 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
+            // While the dedicated raw-input thread is up its `RIDEV_INPUTSINK`
+            // window owns the registration, so the title's pump is sent no
+            // packets at all: this path would gather nothing, and the counts
+            // come through `raw_packet` on that thread instead.
+            if crate::rawmouse::active() || !owns_capture(target) {
                 return false;
             }
             keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
-                    note_kbm_activity();
-                }
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (SHADEX_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+                feed_raw_motion(dx, dy);
             }
             false
         }
         _ => false,
     }
+}
+
+/// Everything one packet of raw mouse counts means to the layer, gathered by
+/// whichever pump took it: the title's own `WM_INPUT` (the window's messages,
+/// once a frame) or the dedicated raw-input thread
+/// ([`crate::rawmouse`]), which takes it as the mouse reports it.
+pub(crate) fn feed_raw_motion(dx: i32, dy: i32) {
+    if dx != 0 || dy != 0 {
+        if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+            note_kbm_activity();
+        }
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        crate::vehicle::note_mouse_motion();
+        if deliberate_motion(dx, dy) {
+            super::note_input(super::LastInput::KeyboardMouse);
+        }
+        // The direct camera's share (SHADEX_MOUSE_CAMERA=direct; nothing otherwise).
+        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+            crate::mousehook::add_motion(dx, dy);
+        }
+    }
+}
+
+/// One `WM_INPUT` packet from the dedicated raw-input thread: the same work
+/// the window's message path did with it, on that thread instead. Only while
+/// the title's window holds the capture: the registration is `RIDEV_INPUTSINK`
+/// and so is fed even while another window has the focus, and a turn given to
+/// the camera then would spin the view behind an alt-tab.
+#[cfg(windows)]
+pub(crate) fn raw_packet(lparam: isize) {
+    if !is_captured() {
+        return;
+    }
+    let hwnd = capture_hwnd();
+    if hwnd != 0 {
+        keep_clipped(hwnd as windows_sys::Win32::Foundation::HWND, false);
+    }
+    if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+        feed_raw_motion(dx, dy);
+    }
+}
+
+/// The raw-input registration is the dedicated thread's no more (its message
+/// loop ended): forget the window it was last said to be on, so the title's
+/// next capture registers again instead of believing it already has.
+#[cfg(windows)]
+pub(crate) fn forget_raw_registration() {
+    *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
 }
 
 struct LookFilter {

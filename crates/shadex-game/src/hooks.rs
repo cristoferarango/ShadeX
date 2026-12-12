@@ -1369,6 +1369,13 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    /// The title's limit on how far the camera may turn between two frames,
+    /// one `ja rel32` made nops of its length (Vodka 0.5.3, from SAS CNF LARP
+    /// LAUNCHER via `larpcity/larp` #3362): the motion vectors of a fast turn
+    /// are derived from that clamped camera and come out far too short, and
+    /// the upscaler and the frame generation then smear and break the
+    /// character up. `SHADEX_TURN_LIMIT=1` leaves the clamp in place.
+    pub turn_limit: Option<Load>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2087,6 +2094,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         range_at: 0xF50,
     }),
+    // `ja +326h` becomes nops: a fast turn keeps the camera it made, and the
+    // motion vectors follow it (Vodka/RVA `0x87_52D4` of this build).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     speech: Some(Speech {
         // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },

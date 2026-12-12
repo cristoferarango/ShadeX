@@ -2509,14 +2509,50 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Removes the title's limit on how far the camera may turn between two
+/// frames (Vodka 0.5.3, from SAS CNF LARP LAUNCHER 1.4.2 via `larpcity/larp`
+/// #3362): the clamp shortens the camera's turn, the motion vectors are
+/// derived from that camera, and a fast turn then comes out with vectors far
+/// shorter than the picture moved, so DLSS/XeSS and the frame generation
+/// smear and break the character up during a flick.
+/// `SHADEX_TURN_LIMIT=1` leaves the clamp in place. Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the motion vectors of fast turns stay short";
+    if std::env::var("SHADEX_TURN_LIMIT").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    }) {
+        tracing::info!(
+            "hook: the title's limit on the camera's turn between frames is left (SHADEX_TURN_LIMIT)"
+        );
+        return;
+    }
+    let Some(l) = shadex_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet; `patch` compares the bytes before it writes.
+    match unsafe { shadex_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("title+{:#x}", l.rva),
+            "hook: the motion vectors follow the camera through fast turns (SHADEX_TURN_LIMIT=1 restores the clamp)"
+        ),
+        Err(e) => {
+            tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; {WITHOUT}", l.rva)
+        }
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `shadex_hle::settings`,
 /// among them the frame-rate cap of `SHADEX_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
-pub fn settings(blake3_hex: &str, base: usize) {
-    let Some(m) = shadex_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
+pub fn settings(blake3_hex: &str, base: usize) {    let Some(m) = shadex_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
     };

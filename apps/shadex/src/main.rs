@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod fgtools;
 mod header;
 mod heap_events;
@@ -170,6 +171,10 @@ enum Command {
     /// Show the paths the environment gives (`SHADEX_GAME_DIR`,
     /// `SHADEX_CACHE_DIR`, `SHADEX_DATA_DIR`) and check them.
     Config,
+    /// Check this PC for the things that cost frames or crash the game
+    /// (pagefile, GPU scheduling, the GPU Windows picks, overlays, remappers,
+    /// memory and disk), as Vodka's launcher's PC Setup does. Reads only.
+    Doctor,
     /// Show the settings that work best on this PC (card, memory, processor,
     /// display) beside what is set now, each with its reason. Changes nothing
     /// unless `--apply` is given.
@@ -346,6 +351,7 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
+        Command::Doctor => doctor::run(),
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]

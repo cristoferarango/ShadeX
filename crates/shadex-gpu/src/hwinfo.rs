@@ -219,9 +219,45 @@ pub fn detect() -> Hardware {
     }
 }
 
+/// How many hardware adapters this PC has (0: not known): a laptop's own card
+/// beside its processor's, or a desktop's two cards. Windows' choice of which
+/// one runs an executable only matters when this is more than one, so
+/// `shadex doctor` asks only then. Software and remote adapters are left out,
+/// as [`card`] leaves them out.
+#[cfg(windows)]
+pub fn adapter_count() -> usize {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    let skip = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    // SAFETY: a DXGI factory made and asked for its adapters, each for its
+    // description; nothing outlives the call.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for i in 0..32 {
+        // SAFETY: indices in order on a live factory.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        // SAFETY: a live adapter.
+        if let Ok(desc) = unsafe { adapter.GetDesc1() }
+            && desc.Flags & skip == 0
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(not(windows))]
-pub fn detect() -> Hardware {
-    Hardware {
+pub fn adapter_count() -> usize {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn detect() -> Hardware {    Hardware {
         gpu: String::new(),
         vendor: Vendor::Other,
         vram_mb: 0,
