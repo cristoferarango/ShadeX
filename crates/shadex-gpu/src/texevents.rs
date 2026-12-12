@@ -107,7 +107,13 @@ const BUFFER: u32 = 1;
 const BOUND: u64 = 256 << 20;
 /// Soft per-frame drain cap on tight VRAM after world load (Larp #2457):
 /// spreads MakeResident bursts so one submit is not a 250+ ms hitch.
+/// Soft cap on texture-upload bytes drained into the GPU copy queue per
+/// host submit after world-load on a tight (8–12 GB) card. Stops a sudden
+/// multi-hundred-MB dump from saturating the card while gameplay runs.
 const DRAIN_PACE: u64 = 32 << 20;
+/// Wider cap during world-load / on larger cards: still bounds one submit so
+/// the copy queue cannot be flooded, without starving the load.
+const DRAIN_PACE_LOAD: u64 = 96 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -3827,7 +3833,14 @@ pub(crate) fn take() -> Option<Drained> {
     for late in &waiting {
         read_late(late, true);
     }
-    let pace = crate::cardmem::tight_budget() && crate::pipeline::make::phases_done();
+    // Always pace: previously pacing only ran when tight_budget && phases_done,
+    // so a mis-read DXGI budget or pre-phases world stream could dump the whole
+    // Ready queue onto the GPU in one submit and peg the card.
+    let drain_cap = if crate::cardmem::tight_budget() && crate::pipeline::make::phases_done() {
+        DRAIN_PACE
+    } else {
+        DRAIN_PACE_LOAD
+    };
     let (pending, mirrors, unbind) = with_queue(|q| {
         if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
             return None;
@@ -3840,7 +3853,7 @@ pub(crate) fn take() -> Option<Drained> {
                 break;
             }
             let sz = p.late.shape.size as u64;
-            if pace && n > 0 && bytes.saturating_add(sz) > DRAIN_PACE {
+            if n > 0 && bytes.saturating_add(sz) > drain_cap {
                 break;
             }
             bytes = bytes.saturating_add(sz);

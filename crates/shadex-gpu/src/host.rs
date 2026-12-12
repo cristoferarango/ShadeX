@@ -420,11 +420,14 @@ fn enter_submit_guard() -> ActiveGuard {
             if retire_gate_count(cur) != 0 {
                 run_enter_submit_guard_hook(GuardHookStage::BlockedOnRetireGate);
             }
+            // Do not burn a core waiting on the retire gate: spin, yield, then park.
+            spins = spins.saturating_add(1);
             if spins < 64 {
-                spins += 1;
                 std::hint::spin_loop();
-            } else {
+            } else if spins < 256 {
                 std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(50));
             }
             continue;
         }
@@ -435,7 +438,12 @@ fn enter_submit_guard() -> ActiveGuard {
         {
             break (cur & REG_TOKEN_MASK) + 1;
         }
-        std::hint::spin_loop();
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     };
     let guard = ActiveGuard { token: Some(token) };
     #[cfg(test)]
