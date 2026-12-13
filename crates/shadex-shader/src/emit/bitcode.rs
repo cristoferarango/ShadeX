@@ -118,6 +118,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Whether it is a constant rather than a variable (`init` alone does
+    /// not say: thread-group memory is defined, mutable).
+    constant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1591,6 +1594,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            constant: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -1604,6 +1608,7 @@ impl Module {
         let g = self.global(name, ty, 0);
         if let V::Global(n) = g {
             self.globals[n as usize].init = Some(i);
+            self.globals[n as usize].constant = true;
         }
         g
     }
@@ -1960,6 +1965,27 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// The `MODULE_CODE_GLOBALVAR` record of `g`:
+    /// `[type, address space << 2 | explicit type | constant, initialiser id
+    /// + 1, linkage (external 0, internal 3), log2 alignment + 1, section]`.
+    /// The constant bit is the global's own, not its having an initialiser:
+    /// thread-group memory is defined (a driver allocates what is defined)
+    /// and mutable (partial writes are atomic read-modify-writes).
+    fn global_record(&self, g: &Global, first_const: u64) -> Vec<u64> {
+        let (init, linkage) = match g.init {
+            Some(i) => (first_const + u64::from(i) + 1, 3),
+            None => (0, 0),
+        };
+        vec![
+            u64::from(g.ty.0),
+            u64::from(g.space) << 2 | 2 | u64::from(g.constant),
+            init,
+            linkage,
+            3,
+            0,
+        ]
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -2037,24 +2063,7 @@ impl Module {
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
-            // [type, address space << 2 | explicit type | constant, init id
-            // + 1, linkage (external 0, internal 3), log2 alignment + 1,
-            // section]
-            let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
-                None => (0, 0, 0),
-            };
-            w.record(
-                7,
-                &[
-                    u64::from(g.ty.0),
-                    u64::from(g.space) << 2 | 2 | constant,
-                    init,
-                    linkage,
-                    3,
-                    0,
-                ],
-            );
+            w.record(7, &self.global_record(g, first_const));
         }
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
@@ -2516,6 +2525,39 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_global_with_an_initialiser_is_a_constant_only_if_it_is_one() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let arr = m.array(4, i32t);
+        // Thread-group memory is *defined* (an undef initialiser, as DXC
+        // emits it: a driver allocates what a module defines) and *mutable*
+        // (a partial write is an atomic read-modify-write a driver must not
+        // fold). Not used for the LDS: defining it changes how the adapter
+        // compiles the wave pairing (`super::super::shader::Shader::lds`).
+        let V::Global(mem) = m.global("lds", arr, 3) else { panic!() };
+        let V::Const(undef) = m.undef(arr) else { panic!() };
+        m.globals[mem as usize].init = Some(undef);
+
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let three = m.i32(3);
+        let four = m.i32(4);
+        let table = m.aggregate(arr, &[one, two, three, four]);
+        let V::Global(cons) = m.constant_global("table", table) else { panic!() };
+
+        // the record: [type, address space << 2 | explicit type | constant,
+        // initialiser id + 1, linkage, log2 alignment + 1, section]
+        let mem = m.global_record(&m.globals[mem as usize], 2);
+        assert_eq!(mem[1], 3 << 2 | 2, "address space 3, a mutable variable");
+        assert_eq!(mem[2], 2 + u64::from(undef) + 1, "its undef initialiser");
+        assert_eq!(mem[3], 3, "internal linkage: it has an initialiser");
+
+        let cons = m.global_record(&m.globals[cons as usize], 2);
+        assert_eq!(cons[1], 0 << 2 | 2 | 1, "address space 0, a constant");
+        assert_eq!(cons[3], 3, "internal linkage");
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

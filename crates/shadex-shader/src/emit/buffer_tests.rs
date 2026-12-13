@@ -148,6 +148,16 @@ mod gpu {
         ]
     }
 
+    /// DS `op` on the dword at `[addr + (offset1:offset0)]`, `vdata` its data
+    /// field and `vdst` its result field (`w1`'s bytes as the translation
+    /// reads them: result, data, address).
+    const fn ds(op: u16, vdst: u8, vdata: u8, addr: u8, offset0: u8, offset1: u8) -> [u32; 2] {
+        [
+            0x36 << 26 | (op as u32) << 18 | (offset1 as u32) << 8 | offset0 as u32,
+            (vdst as u32) << 24 | (vdata as u32) << 8 | addr as u32,
+        ]
+    }
+
     /// MTBUF `op vdata, off, s[srsrc:srsrc+3], 0 format:format` (at byte 0).
     const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
         [
@@ -303,6 +313,85 @@ mod gpu {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
+        lowered_checked(native, p, st, res, io, emitted, check)
+    }
+
+    /// A compute program (the one [`build_cs_full`] builds) in a group of
+    /// `threads` wave64 threads with `granules` of 512 bytes of group memory
+    /// declared (`COMPUTE_PGM_RSRC2`'s LDS size), and every check the
+    /// translation makes.
+    ///
+    /// A console wave of 64 lanes is run as two host waves of 32 where the
+    /// host's widest wave is 32 lanes ([`lower::TEST_HOST_WAVE32`]), which
+    /// puts ShadeX's own dwords (the wave counter, the write sink) past the
+    /// program's LDS.
+    fn build_cs_lds(body: &[u32], granules: u32, threads: u32) -> HostShader {
+        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1 | granules << 15,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lowered_checked(native, p, st, res, io, true, |_| {})
+    }
+
+    /// `native`'s program lowered (`emitted`: through `emit`'s retries) into
+    /// a host shader, checked.
+    #[allow(clippy::too_many_arguments)]
+    fn lowered_checked(
+        native: NativeProgram,
+        p: ir::Program,
+        st: crate::structure::Structured,
+        res: resource::Resources,
+        io: crate::io::Io,
+        emitted: bool,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
             let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
@@ -454,6 +543,25 @@ mod gpu {
             }
             Ok(Host { device })
         }
+    }
+
+    /// Whether the adapter runs PSOs that ask for 32-lane waves
+    /// (`WaveSize(32)`, which a console wave of 64 split into two asks for).
+    /// WARP emulates waves of 4 lanes here (min and max both 4), so it cannot:
+    /// `CreateComputePipelineState` answers `E_INVALIDARG` to such a PSO.
+    fn supports_wave32(host: &Host) -> bool {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the feature is queried into a struct of the size given.
+        let queried = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    std::ptr::from_mut(&mut opts).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        };
+        queried && opts.WaveLaneCountMin <= 32 && opts.WaveLaneCountMax >= 32
     }
 
     fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
@@ -4288,18 +4396,7 @@ mod gpu {
             };
             // These shaders are compiled for wave32 hosts (`WaveSize(32)`); skip adapters
             // (such as WARP, whose wave size is 4..16) that cannot run WaveSize(32) PSOs.
-            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-            let supports_wave32 = unsafe {
-                host.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS1,
-                        std::ptr::from_mut(&mut opts1).cast(),
-                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
-                    )
-                    .is_ok()
-            } && opts1.WaveLaneCountMin <= 32
-                && opts1.WaveLaneCountMax >= 32;
-            if !supports_wave32 {
+            if !supports_wave32(&host) {
                 continue;
             }
             let got = run(&host, &shader, &cases, None)
@@ -4379,23 +4476,162 @@ mod gpu {
             Ok(h) => h,
             Err(_) => return,
         };
-        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        let supports_wave32 = unsafe {
-            host.device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS1,
-                    std::ptr::from_mut(&mut opts1).cast(),
-                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
-                )
-                .is_ok()
-        } && opts1.WaveLaneCountMin <= 32
-            && opts1.WaveLaneCountMax >= 32;
-        if !supports_wave32 {
+        if !supports_wave32(&host) {
             return;
         }
         let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
         assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
         let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
         assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
+    }
+
+    /// [`lower::TEST_HOST_WAVE32`] set for a test (a host whose widest wave is
+    /// 32 lanes, so a console wave of 64 runs as two host waves and ShadeX's
+    /// own dwords lie past the program's LDS), put back on drop.
+    struct HostWave32(Option<bool>);
+
+    impl Drop for HostWave32 {
+        fn drop(&mut self) {
+            lower::TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+
+    /// The wave32 console program `body` (in a group of 64 threads, 512 bytes
+    /// of group memory declared: 128 dwords) on the hardware adapter and on
+    /// WARP, in `cases` (its root constants `s0..s3`), per case the dword it
+    /// stored.
+    ///
+    /// A wave of 64 lanes run as two waves of 32 declares `WaveSize(32)`, and
+    /// an adapter whose widest wave is narrower (WARP's 4 here) cannot create
+    /// the pipeline at all, so it is left out: on it the console wave would
+    /// not be two halves of a wave but four, and the LDS dwords past the
+    /// program's are the same on either.
+    fn run_lds(body: &[u32], cases: &[[u32; 4]]) -> Vec<u32> {
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _wave = HostWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let shader = build_cs_lds(body, 1, 64);
+        let mut out = Vec::new();
+        for warp in [false, true] {
+            // (the hardware adapter may not be there; WARP always is)
+            let Ok(host) = device(warp) else {
+                continue;
+            };
+            if !supports_wave32(&host) {
+                continue;
+            }
+            let got = run(&host, &shader, cases, None)
+                .unwrap_or_else(|e| panic!("{}: {e}", if warp { "WARP" } else { "hardware" }));
+            if out.is_empty() {
+                out = got;
+            } else {
+                assert_eq!(got, out, "WARP and the hardware adapter disagree");
+            }
+        }
+        out
+    }
+
+    /// RDNA2: an LDS access past the group's declared LDS reads 0 and drops
+    /// writes. The console program is a wave of 64 lanes, run as two host
+    /// waves of 32, so the dwords ShadeX keeps past the program's (the wave
+    /// counter, the write sink) lie right past them: a write there used to
+    /// land in ShadeX's own dword and read back. Inside the 128 dwords
+    /// declared the dword written reads back; past them it reads 0.
+    #[test]
+    fn lds_past_the_declared_allocation_reads_zero_and_drops_the_write() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&ds(0x00d, 0, 2, 1, 0, 0)); // ds_write_b32 [v1 + 0], v2
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds(0x036, 3, 0, 1, 0, 0)); // ds_read_b32 v3, [v1 + 0]
+        body.push(vop1(0x001, 0, vgpr(3))); // v_mov_b32 v0, v3
+        let cases = [
+            [0, 0x1122_3344, 0, 0],           // dword 0: in bounds
+            [508, 0x5566_7788, 0, 0],         // dword 127: the last one in bounds
+            [512, 0x99aa_bbcc, 0, 0],         // dword 128: the first one past them
+            [4096, 0xdead_beef, 0, 0],        // far past them
+            [0xffff_fffc, 0x0bad_f00d, 0, 0], // (2^32 - 4) >> 2: a dword of 2^30
+        ];
+        let want = [0x1122_3344, 0x5566_7788, 0, 0, 0];
+        assert_eq!(run_lds(&body, &cases), want);
+    }
+
+    /// Bytes and halves past the declaration likewise (their dword is the
+    /// one checked): byte 511 is the last of the 128 dwords, byte 512 the
+    /// first past them.
+    #[test]
+    fn lds_byte_past_the_declared_allocation_reads_zero_and_drops_the_write() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&ds(0x01e, 0, 2, 1, 0, 0)); // ds_write_b8 [v1 + 0], v2
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds(0x03a, 3, 0, 1, 0, 0)); // ds_read_u8 v3, [v1 + 0]
+        body.push(vop1(0x001, 0, vgpr(3))); // v_mov_b32 v0, v3
+        let cases = [
+            [0, 0x0ab, 0, 0],   // byte 0
+            [511, 0x0cd, 0, 0], // the last byte of dword 127
+            [512, 0x0ab, 0, 0], // the first byte past the 128 dwords
+            [513, 0x0cd, 0, 0], // (within the dword past it)
+        ];
+        let want = [0x0ab, 0x0cd, 0, 0];
+        assert_eq!(run_lds(&body, &cases), want);
+    }
+
+    /// A read of two dwords checks each against the declaration: the one its
+    /// immediate offset takes past them reads 0 while the other reads what
+    /// the program wrote.
+    #[test]
+    fn lds_read2_checks_each_dword_against_the_declaration() {
+        let program = |take: u8| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ds(0x00d, 0, 2, 1, 0, 0)); // ds_write_b32 [v1], v2
+            // A write past the declaration too, at the dword the read's second
+            // half takes in the first case: the console drops it, so it cannot
+            // make that half read anything but 0.
+            body.extend_from_slice(&ds(0x00d, 0, 2, 4, 0, 0)); // ds_write_b32 [v4], v2
+            body.push(S_BARRIER);
+            // ds_read2_b32 v3, [v1 + 0 dwords, v1 + 128 dwords] (128 dwords on:
+            // the first dword past the declaration)
+            body.extend_from_slice(&ds(0x037, 3, 0, 1, 0, 128));
+            body.push(vop1(0x001, 0, vgpr(take))); // v_mov_b32 v0, v<take>
+            body
+        };
+        // v1: the address; v2: the value; v4: 512, dword 128, the first past
+        // the 128 the program declares (and the read's second half in case 0)
+        let cases = [[0, 0x1122_3344, 0, 512], [508, 0x5566_7788, 0, 512]];
+        // dword 127 written through the address, and read at offset 0 of the
+        // second case: v3 in bounds, v4 past them
+        assert_eq!(run_lds(&program(3), &cases), [0x1122_3344, 0x5566_7788]);
+        assert_eq!(run_lds(&program(4), &cases), [0, 0]);
+    }
+
+    /// An atomic past the declaration neither adds nor leaves anything: its
+    /// result is 0 (the console's read there) and the dword keeps its value.
+    /// Inside, the add of every lane lands and the value returned is the one
+    /// the dword held, so a returned 0 there would be the dropping.
+    #[test]
+    fn lds_atomic_past_the_declaration_adds_nothing_and_returns_zero() {
+        // Every lane of the wave adds `delta` to [v1], so the dword's total
+        // does not depend on the order the lanes' atomics run in (and a
+        // returned value does not, which is why `delta` 0 takes that one:
+        // every lane then gets what the dword held).
+        let body = |delta: u8, take: u8| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ds(0x00d, 0, 2, 1, 0, 0)); // ds_write_b32 [v1], v2
+            body.push(S_BARRIER);
+            body.extend_from_slice(&ds(0x020, 4, delta, 1, 0, 0)); // ds_add_rtn_u32 v4, [v1], v<delta>
+            body.push(S_BARRIER);
+            match take {
+                // the dword after the add
+                0 => body.extend_from_slice(&ds(0x036, 0, 0, 1, 0, 0)),
+                // what the add returned
+                _ => body.push(vop1(0x001, 0, vgpr(4))),
+            }
+            body
+        };
+        let cases = [[0, 10, 5, 0], [512, 10, 5, 0]];
+        // in bounds: 10 plus the 5 of each of the 64 lanes; past them: the
+        // write and the adds were dropped, so it reads 0
+        assert_eq!(run_lds(&body(3, 0), &cases), [10 + 64 * 5, 0], "the dword after the adds");
+        assert_eq!(run_lds(&body(2, 4), &cases), [10, 0], "what the add returned");
     }
 }

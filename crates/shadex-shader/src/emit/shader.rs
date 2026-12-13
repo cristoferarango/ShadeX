@@ -337,6 +337,12 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The dwords of [`Shader::lds_dwords`] the program itself declared
+    /// (`COMPUTE_PGM_RSRC2`'s LDS size, or a mesh shader's): the rest are
+    /// ShadeX's own (exchange slots, the write sink), which no program access
+    /// may reach. RDNA2 reads 0 past the program's LDS and drops writes and
+    /// atomics there ([`super::lower`]'s `ds`).
+    pub lds_title: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -425,6 +431,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            lds_title: 0,
             lds: None,
             main,
             entry,
@@ -457,7 +464,20 @@ impl Shader {
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
-    /// space 3.
+    /// space 3 — the program's own dwords ([`Shader::lds_title`]), then
+    /// ShadeX's (the wave counter, the exchange slots, the write sink).
+    ///
+    /// It goes out as an *external declaration*, not as a definition (an
+    /// undef initialiser and internal linkage, which is what DXC emits and
+    /// what makes a driver allocate exactly these dwords). Defining it
+    /// changes how the adapter compiles the shader, and with it the wave of
+    /// 64 lanes ShadeX runs as two of 32: defined, the exchange behind a
+    /// cached ballot reads a slot nobody wrote
+    /// (`p4_4_wave64_readfirstlane_cached_ballot_exec_halves`, which passes
+    /// declared). What a declaration leaves the driver to choose is a
+    /// question for the wave work, not for the bounds of a program's
+    /// accesses; the record notes that a definition would not be a constant
+    /// ([`super::bitcode`]'s `Global`).
     pub fn lds(&mut self) -> V {
         if let Some(g) = self.lds {
             return g;

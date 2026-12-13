@@ -673,6 +673,10 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    /// The LDS dword past the program's own that a write past them is aimed
+    /// at, where the program's LDS leaves a dword of the host's limit free
+    /// ([`Lower::ds`]); `None` there, and stores are guarded instead.
+    lds_sink: Option<u32>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -5101,6 +5105,9 @@ impl<'a> Lower<'a> {
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
+            // What the program itself declared (and what it may therefore
+            // reach): RDNA2 reads 0 past it and drops writes there.
+            s.lds_title = s.lds_dwords;
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
@@ -5285,6 +5292,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.lds_title = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -5345,6 +5353,19 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = slot + 2;
             }
         }
+        // One dword past the program's LDS that a write past it is aimed at:
+        // RDNA2 drops such a write, and aiming it there keeps it out of the
+        // dwords ShadeX keeps past the program's, and out of the control flow
+        // a guard around every store would add ([`Lower::ds`]). A program
+        // whose LDS fills the host's limit has none to spare and guards its
+        // stores instead.
+        let lds_sink = if s.lds_dwords > 0 && lds_fits(s.lds_dwords + 1, s.mesh.is_some()) {
+            let at = s.lds_dwords;
+            s.lds_dwords += 1;
+            Some(at)
+        } else {
+            None
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -5369,6 +5390,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            lds_sink,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -9031,6 +9053,30 @@ impl<'a> Lower<'a> {
         Some((head, join))
     }
 
+    /// `a` and `b` as one guard: the lanes both pass.
+    fn both_guards(&mut self, a: Option<V>, b: Option<V>) -> Option<V> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(self.s.m.bin(self.cur, Bin::And, a, b)),
+            (x, None) | (None, x) => x,
+        }
+    }
+
+    /// Where a store of group memory lands, and the guard its lanes need: past
+    /// the program's LDS ([`Shader::lds_title`]) the console drops the store,
+    /// so the index is aimed at [`Self::lds_sink`] there — no control flow, and
+    /// nothing of the program's or of ShadeX's touched — and where the program's
+    /// LDS leaves no dword free the store keeps the bounds guard instead.
+    fn write_index(&mut self, index: V, inside: Option<V>) -> (V, Option<V>) {
+        match (self.lds_sink, inside) {
+            (Some(sink), Some(g)) => {
+                let s = self.s.m.i32(sink);
+                (self.s.m.select(self.cur, g, index, s), None)
+            }
+            (_, None) => (index, None),
+            (None, inside) => (index, inside),
+        }
+    }
+
     /// Ends guarded code; each (value inside, value outside) becomes a phi.
     fn end_guarded(&mut self, at: Option<(usize, usize)>, values: &[(V, V)]) -> Vec<V> {
         let Some((head, join)) = at else {
@@ -10102,21 +10148,65 @@ impl<'a> Lower<'a> {
             Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
             _ => None,
         };
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // The LDS the program declares ([`Shader::lds_title`]): RDNA2 reads 0
+        // past it and drops writes and atomics there, and ShadeX's own dwords
+        // (exchange slots, the write sink) lie past the program's, where none
+        // of its accesses may land. Each access is therefore taken as the
+        // dword `(address + offset) >> 2` of the program's LDS only while that
+        // index is below the program's count; past it the read's value is 0
+        // and the write is dropped (`lds_sink`, or a guard where the program's
+        // LDS leaves no dword free). A lane's address may be one it does not
+        // hold on the console at this instruction (a lane outside EXEC, a
+        // console wave run as two host waves), so the index is checked per
+        // lane, and per dword of a 64/96/128-bit access.
+        let title = self.s.lds_title;
+        // Whether the access cannot leave the program's LDS: `a`'s proven
+        // upper bound, plus the offset and the dwords the access takes, stays
+        // below the program's bytes. Only a constant address is ever proven
+        // (a register's is unknown); a proven access needs no check at all.
+        let stays = |l: &mut Self, bytes: u32, dwords: u32| -> bool {
+            let hi = l.s.m.known_u32_max(a, 8);
+            u64::from(hi) + u64::from(bytes) + 4 * u64::from(dwords) <= 4 * u64::from(title)
+        };
+        // The dword index of the access at `bytes` into `a` (0 for a lane
+        // [`idle`] names, which reads a dword the program has), and the
+        // lanes of the access whose dword is inside the program's LDS (`None`
+        // where `stays` proved every access in bounds, whatever the lane).
+        let dword = |l: &mut Self, bytes: u32, dwords: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let mut index = l.s.m.bin(c, Bin::LShr, at, two);
+            let inside = (!stays(l, bytes, dwords)).then(|| {
+                let n = l.s.m.i32(title);
+                l.s.m.cmp(c, pred::IULT, index, n)
+            });
             if let Some(g) = idle {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
+            (index, inside)
+        };
+        // The element of group memory at `index`.
+        let element = |l: &mut Self, index: V| -> V {
+            let c = l.cur;
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
+        // `x`, or 0 where `inside` says the access was out of bounds (the
+        // console's read there).
+        let bounded = |l: &mut Self, inside: Option<V>, x: V| -> V {
+            match inside {
+                Some(g) => {
+                    let c = l.cur;
+                    let z = l.s.m.i32(0);
+                    l.s.m.select(c, g, x, z)
+                }
+                None => x,
+            }
+        };
+        // The width of an access in dwords.
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
             Some("b96") => 3,
@@ -10149,7 +10239,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (index, inside) = dword(self, offset, 1);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -10158,14 +10248,19 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
+                let p = element(self, index);
                 let w = self.s.m.load(c, p);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
+                // Out of bounds the console's read is 0, so the half (or the
+                // whole dword of `_d16`) is 0 too.
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
                     let x = self.s.m.bin(c, Bin::Shl, x, k);
-                    self.s.m.bin(c, Bin::AShr, x, k)
+                    let x = self.s.m.bin(c, Bin::AShr, x, k);
+                    bounded(self, inside, x)
                 } else {
-                    self.s.m.bin(c, Bin::And, x, mask)
+                    let x = self.s.m.bin(c, Bin::And, x, mask);
+                    bounded(self, inside, x)
                 };
                 let x = if base == name {
                     x
@@ -10201,6 +10296,9 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let (index, bound) = self.write_index(index, inside);
+                let guard = self.both_guards(guard, bound);
+                let p = element(self, index);
                 let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
@@ -10220,8 +10318,10 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (index, inside) = dword(self, off + 4 * k, 1);
+                    let p = element(self, index);
                     let x = self.s.m.load(self.cur, p);
+                    let x = bounded(self, inside, x);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -10256,8 +10356,22 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
-                self.s.m.store(self.cur, p, x);
+                let (index, inside) = dword(self, off, 1);
+                let (index, bound) = self.write_index(index, inside);
+                match bound {
+                    // No dword to spare for the write sink: the store itself
+                    // is guarded for the lanes the address took out of bounds.
+                    Some(g) => {
+                        let at = self.begin_guarded(Some(g));
+                        let p = element(self, index);
+                        self.s.m.store(self.cur, p, x);
+                        self.end_guarded(at, &[]);
+                    }
+                    None => {
+                        let p = element(self, index);
+                        self.s.m.store(self.cur, p, x);
+                    }
+                }
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -10292,7 +10406,13 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        // An atomic past the program's LDS is dropped on the console, and its
+        // read returns 0: the whole compare-exchange runs behind a guard (its
+        // sink is not wanted: a loop over a contended dword may spin), and
+        // the value it returns is 0 for the lanes the address took outside.
+        let (index, inside) = dword(self, offset, 1);
+        let p = element(self, index);
+        let guard = self.both_guards(guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -10300,6 +10420,7 @@ impl<'a> Lower<'a> {
         } {
             let at = self.begin_guarded(guard);
             let r = self.lds_float_min_max(p, v0, max);
+            let r = bounded(self, inside, r);
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
                 self.write(inst, Reg::V(reg), r, None);
@@ -10316,6 +10437,7 @@ impl<'a> Lower<'a> {
                 .m
                 .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
         };
+        let r = bounded(self, inside, r);
         let r = self.end_guarded(at, &[(r, outside)])[0];
         if let Some(reg) = dst_reg {
             self.write(inst, Reg::V(reg), r, None);
