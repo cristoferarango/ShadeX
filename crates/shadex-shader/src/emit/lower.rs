@@ -11608,19 +11608,18 @@ impl<'a> Lower<'a> {
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             // The console's range check gives zero for the bytes past the
             // title's view; the whole-heap form of a table entry
-            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. For
-            // the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
-            // makeup's blur reads seven weight pairs, by a count from its
-            // constants, from a view of two), a read at an offset the code
-            // computes takes its entry as a slot alone: the host binds a raw
-            // view with the title's bounds, and D3D12 gives zero past it, also
-            // for single dwords of a wider load across its end. A read at an
-            // offset fixed in the code keeps the heap form: such offsets lie
-            // in the layout the title declared for the view. Every other
-            // program keeps the heap form.
-            if super::by_hash::current_lowering().bounded_scalar_reads
-                && !matches!(addr, V::Const(_))
-            {
+            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. A read
+            // at an offset the code computes takes its entry as a slot alone:
+            // the host binds a raw view with the title's bounds, and D3D12
+            // gives zero past it, also for single dwords of a wider load
+            // across its end (the mirror makeup's blur reads seven weight
+            // pairs, by a count from its constants, from a view of two). A
+            // read at an offset fixed in the code keeps the heap form: such
+            // offsets lie in the layout the title declared for the view. The
+            // host keeps the heap form where it has no single slot to bind
+            // ([`super::HostShader::slot_views`]), so a program whose reads
+            // never pass a view's end costs no slot.
+            if !matches!(addr, V::Const(_)) {
                 self.note_slot(src);
             }
             let h = self.handle(site, src, false, (11, 0))?;
@@ -17443,6 +17442,82 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A typed store of `count` channels (`vals`, one VGPR each) into the
+    /// view `src` at element `index`: through a handle of the class the host's
+    /// table of strides marks the view one ([`Self::integer_view`]: floats,
+    /// or unsigned or signed integers), each value in the class's own.
+    ///
+    /// DXIL's typed store writes every channel of the view, so a store of
+    /// fewer than four loads the element first and keeps the channels the
+    /// console's store does not write (its hardware writes the bytes of the
+    /// channels its opcode names alone). The full four write straight.
+    ///
+    /// Floats go as floats (a unorm or snorm view converts them, as the
+    /// hardware's typed store does); integers as the dwords they are (a view
+    /// of 8 or 16 bits a channel takes the low bits of each).
+    #[allow(clippy::too_many_arguments)]
+    fn typed_store(
+        &mut self,
+        site: Site,
+        src: &Source,
+        index: Option<V>,
+        vals: &[V],
+        count: u32,
+        guard: Option<V>,
+        u: u32,
+    ) -> Result<(), Why> {
+        let at = self.begin_guarded(guard);
+        let index = index.unwrap_or(self.s.m.i32(0));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(0xF);
+        let store = |l: &mut Self, base: u32, floats: bool| -> Result<(), Why> {
+            let c = l.cur;
+            let h = l.handle(site, src, false, (10 | u, (4 << 8) | base))?;
+            let kept = if count == 4 {
+                Vec::new()
+            } else {
+                if u & 0x1000 != 0 {
+                    l.s.flags |= flags::TYPED_UAV_LOADS;
+                }
+                let ret = if floats { l.s.t.res_ret } else { l.s.t.res_ret_i32 };
+                let name = if floats { "bufferLoad.f32" } else { "bufferLoad.i32" };
+                let r = l.s.op(c, name, Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                (0..4).map(|k| l.s.m.extract(c, r, k)).collect()
+            };
+            let mut args = vec![h, index, iu];
+            for k in 0..4u32 {
+                let x = if k < count { vals[k as usize] } else { kept[k as usize] };
+                args.push(if floats { l.as_float(x) } else { l.as_int(x) });
+            }
+            args.push(mask);
+            let void = l.s.t.void;
+            let name = if floats { "bufferStore.f32" } else { "bufferStore.i32" };
+            l.s.op(c, name, Attr::NoUnwind, void, 69, &args);
+            Ok(())
+        };
+        match self.integer_view(src)? {
+            None => store(self, 9, true)?,
+            Some((int, signed)) => {
+                let [on_int, on_float] = [(); 2].map(|()| self.s.m.new_block());
+                self.s.m.terminate(self.cur, Term::CondBr(int, on_int, on_float));
+                let [on_uint, on_sint, join] = [(); 3].map(|()| self.s.m.new_block());
+                self.cur = on_int;
+                self.s.m.terminate(self.cur, Term::CondBr(signed, on_sint, on_uint));
+                for (block, base) in [(on_uint, 5), (on_sint, 4)] {
+                    self.cur = block;
+                    store(self, base, false)?;
+                    self.s.m.terminate(self.cur, Term::Br(join));
+                }
+                self.cur = on_float;
+                store(self, 9, true)?;
+                self.s.m.terminate(self.cur, Term::Br(join));
+                self.cur = join;
+            }
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Buffer {
             data,
@@ -17866,34 +17941,34 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
-            let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+            let (op, name) = if typed && !scalar_uint && half.is_none() {
+                // The console's typed store moves the channels its opcode
+                // names (`format_x` to `format_xyzw`): one to four, masked to
+                // them, into a view the title made with as many. The element
+                // is the index the code gives; bytes at an offset of the
+                // access, or of the place the host binds the view at, are a
+                // store this does not place, and is refused rather than
+                // written to the wrong element.
+                if !matches!(off, V::Const(0)) {
+                    return Err("a typed buffer store at an offset");
                 }
-                if scalar_uint {
-                    // DXIL requires a full typed-store mask even for a scalar UAV.
-                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
-                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                    args.extend(vals);
-                    (69, "bufferStore.i32")
-                } else if let Some(place) = half {
-                    // Four unsigned integers.
+                return self.typed_store(site, src, index, &vals, count, guard, u);
+            } else if typed {
+                // A view the host's table of strides marks one of 32-bit
+                // integers (`scalar_uint`), and one the shader moves halves
+                // through (`half`): four integers of a full mask either way.
+                let component = if scalar_uint {
+                    0x105
+                } else {
+                    let place = half.expect("a typed store that is neither");
                     self.half_views.insert(place);
                     self.half_accesses += 1;
-                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
-                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                    args.extend(vals);
-                    (69, "bufferStore.i32")
-                } else {
-                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                    for x in vals {
-                        args.push(self.as_float(x));
-                    }
-                    (69, "bufferStore.f32")
-                }
+                    0x405
+                };
+                args.push(self.handle(site, src, false, (10 | u, component))?);
+                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                args.extend(vals);
+                (69, "bufferStore.i32")
             } else {
                 match index {
                     Some(_) => return Err("a structured buffer of unknown stride"),
@@ -17934,7 +18009,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let r = if typed {
-            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+            // The element is the index the code gives; bytes of an offset in
+            // the access or in the place the host binds the view at are not
+            // placed.
+            if !matches!(off, V::Const(0)) {
                 return Err("a typed buffer load at an offset");
             }
             if uav {

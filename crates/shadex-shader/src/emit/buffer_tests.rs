@@ -447,27 +447,25 @@ mod gpu {
     }
 
     #[test]
-    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
         let mut descriptor = s_load_dwordx4(12, 4);
         descriptor[1] |= 32; // table slot 1, entry 1
         // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
         for listed in [false, true] {
-            let _lowering = enter_lowering(Lowering {
-                bounded_scalar_reads: listed,
-                ..Lowering::default()
-            });
+            let _lowering = enter_lowering(Lowering { bounded_scalar_reads: listed, ..Lowering::default() });
             for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
                 let mut body = descriptor.to_vec();
                 body.extend([0xf424_0406, offset]);
                 body.push(vop1(0x001, 0, sgpr(17)));
                 build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
-                    // Only a read the code places may pass the view's end, and only a
-                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    // Only a read the code places may pass the view's end. No
+                    // program's hash is asked: where no single slot is free
+                    // the host keeps the heap form (`HostShader::slot_views`).
                     assert_eq!(
                         lowered.slot_views.contains(&(1, 1)),
-                        listed && computed,
+                        computed,
                         "listed {listed}, computed {computed}"
                     );
                 });
@@ -505,6 +503,133 @@ mod gpu {
                 );
             });
         }
+    }
+
+    /// The console's typed store moves the channels its opcode names, not a
+    /// view of four floats: a store of fewer than four loads the element and
+    /// keeps the channels it does not write (DXIL's typed store writes every
+    /// channel of the view), through handles of four floats either way.
+    #[test]
+    fn typed_stores_write_the_other_channels_of_the_view_untouched() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let _lowering = enter_lowering(Lowering::default());
+        // opcode: buffer_store_format_x, _xy, _xyz, _xyzw
+        for op in [0x04u8, 0x05, 0x06, 0x07] {
+            let channels = u32::from(op - 0x03);
+            let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+            body.extend(s_load_dwordx4(12, 4));
+            body.extend(mubuf(op, 1, 5, 12, true, 0)); // store the first channels of v1..
+            let shader = build_cs_with_table_entry(&body, false, Some((0, ResourceType::Uav)), |lowered| {
+                // A store of four channels reads nothing first; one of fewer
+                // reads the view's four, keeps those the opcode does not
+                // name, and stores all four under a full mask (the validator
+                // lets a typed UAV store write nothing less).
+                let store = ("dx.op.bufferStore.f32".to_owned(), [0x100a, 0x409], Some(15));
+                let mut want = Vec::new();
+                if channels < 4 {
+                    want.push(("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None));
+                }
+                want.push(store);
+                assert_eq!(lowered.typed_buffer_accesses, want, "opcode {op:#04x}");
+            });
+            validate_dxil(&shader.dxil, &format!("a typed store of {channels} channels"));
+        }
+    }
+
+    /// A VOP1 `op vdst, literal`.
+    const fn vop1_lit(op: u16, vdst: u8, lit: u32) -> [u32; 2] {
+        [0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | 255, lit]
+    }
+
+    /// A typed store of fewer channels than the view has keeps the channels
+    /// its opcode does not name, as the console's does: the view is written
+    /// whole first (`format_xyzw`), then in part, and its bytes read back
+    /// raw, on the hardware adapter and WARP.
+    ///
+    /// The typed view (`TestView::Store`) starts at element 8 of the buffer:
+    /// byte 128 of 4-dword elements, byte 32 of one-dword ones.
+    #[test]
+    fn typed_stores_of_fewer_channels_keep_the_rest_on_gpu_and_warp() {
+        use super::super::VIEW_INTEGER;
+        // A float view: `format_x` writes x; y, z and w keep what the whole
+        // store left. An integer view: `format_xy` writes x and y. A packed
+        // normalized view: `format_xy` of one dword, the other two byte
+        // channels kept.
+        struct Case {
+            format: DXGI_FORMAT,
+            stride: u32,
+            op: u8,
+            /// The whole store's four floats, or 32-bit integers.
+            whole: [u32; 4],
+            /// The partial store's values (the opcode's channels).
+            part: [u32; 2],
+            /// Each dword of a whole element, as the view keeps them.
+            want: [u32; 4],
+        }
+        let cases = [
+            Case {
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                stride: 16,
+                op: 0x04,
+                whole: [1.0f32.to_bits(), (-0.5f32).to_bits(), 10.0f32.to_bits(), 6.0f32.to_bits()],
+                part: [2.0f32.to_bits(), 0],
+                want: [2.0f32.to_bits(), (-0.5f32).to_bits(), 10.0f32.to_bits(), 6.0f32.to_bits()],
+            },
+            Case {
+                format: DXGI_FORMAT_R32G32B32A32_SINT,
+                stride: 16 | VIEW_INTEGER,
+                op: 0x05,
+                whole: [3, (-5i32) as u32, 7, 9],
+                part: [11, 13],
+                want: [11, 13, 7, 9],
+            },
+            Case {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                stride: 4,
+                op: 0x05,
+                // 1.0 and 0.0 are exact in an 8-bit normalized view.
+                whole: [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+                part: [0, 1.0f32.to_bits()],
+                // x = 0, y = 255, z = 0, w = 255.
+                want: [0xFF00_FF00, 0, 0, 0],
+            },
+        ];
+        let mut wrong = Vec::new();
+        for c in &cases {
+            let dwords = if c.format == DXGI_FORMAT_R8G8B8A8_UNORM { 1 } else { 4 };
+            let element = 8 * dwords * 4;
+            // The whole store's values are the program's own literals: the
+            // root constants carry the heap byte of the typed view (`s3`),
+            // which the descriptor load below reads.
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            for k in 0..4u8 {
+                body.extend(vop1_lit(0x01, 1 + k, c.whole[k as usize]));
+            }
+            body.extend(s_load_dwordx4_at(12, 6, 3)); // the typed view, from the heap
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0)); // format_xyzw of v[1:4]
+            body.push(S_BARRIER);
+            let channels = if c.op == 0x04 { 1 } else { 2 };
+            for k in 0..channels {
+                body.extend(vop1_lit(0x01, 6 + k as u8, c.part[k as usize]));
+            }
+            body.extend(mubuf(c.op, 6, 5, 12, true, 0));
+            body.push(S_BARRIER);
+            let typed = Typed { slot: 1, format: c.format, stride: c.stride, view: TestView::Store };
+            let case = [0, 0, 0, 32]; // the typed view is heap slot 1: byte 32
+            for k in 0..dwords {
+                let mut b = body.clone();
+                b.extend(mubuf(0x0C, 0, 0, 8, false, (element + 4 * k) as u16));
+                let shader = build_cs(&b, true);
+                let (want, what) = (c.want[k as usize], format!("{:?} opcode {:#04x} dword {k}", c.format, c.op));
+                run_cases_with(&shader, &[case], Some(typed), |backend, _, got| {
+                    if got != want {
+                        wrong.push(format!("{backend}: {what}: {got:#010x}, want {want:#010x}"));
+                    }
+                });
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// One GPU test at a time (several at once on WARP have hung or
@@ -5124,6 +5249,34 @@ mod gpu {
         for (name, body) in [("in bounds", &in_bounds), ("dynamic address", &dynamic)] {
             let (seconds, bytes) = time(body);
             eprintln!("{name}: {:.3} ms per translation, {bytes} bytes of DXIL", seconds * 1e3);
+        }
+    }
+
+    /// A typed store's translation, whole (`format_xyzw`, which reads
+    /// nothing first) and in part (`format_x`, which reads the view's four
+    /// channels to keep three): what the read-modify-write costs.
+    #[test]
+    fn benchmark_typed_store_lowering() {
+        for op in [0x07u8, 0x04] {
+            let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+            body.extend(s_load_dwordx4(12, 4));
+            body.extend(mubuf(op, 1, 5, 12, true, 0));
+            let time = || {
+                let mut bytes = 0;
+                let rounds = 50u32;
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    let shader = build_cs_with_table_entry(&body, false, Some((0, ResourceType::Uav)), |_| {});
+                    bytes = shader.dxil.len();
+                }
+                (start.elapsed().as_secs_f64() / f64::from(rounds), bytes)
+            };
+            let (seconds, bytes) = time();
+            let channels = op - 0x03;
+            eprintln!(
+                "format_{channels} channels: {:.3} ms per translation, {bytes} bytes of DXIL",
+                seconds * 1e3
+            );
         }
     }
 }

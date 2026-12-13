@@ -5727,6 +5727,9 @@ impl State {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
+                // The word each viewed entry stands as before any slot is
+                // asked for, for the ones no free slot can take.
+                let kept: Vec<u32> = viewed.iter().map(|(k, _)| built.words[*k as usize]).collect();
                 // Each twin made readable as the kind the layout names its
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
@@ -5750,8 +5753,14 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                for ((k, kind), kept) in viewed.into_iter().zip(kept) {
+                    // A slot of the stage's own list, or, where none is free,
+                    // the word as it stands: the bytes' place in the heap
+                    // view, whose end D3D12 does not check (a read past the
+                    // view's end then reads what lies after it, as before).
+                    let word = self
+                        .view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)
+                        .unwrap_or(kept);
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
