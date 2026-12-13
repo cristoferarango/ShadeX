@@ -298,14 +298,16 @@ pub struct HostShader {
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
     /// numbers (its size), reads or writes the view through a handle that
-    /// is no raw shader view's, or (for the programs
-    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
-    /// buffer read at an offset the code computes. With
+    /// is no raw shader view's, or needs the view's own bounds for a scalar
+    /// buffer read at an offset the code computes (the console gives zero
+    /// past them; the heap form holds no end). With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
-    /// raw handles of it, which take the dword either way, or none.
+    /// raw handles of it, which take the dword either way, or none. The
+    /// host keeps the heap form where it has no single slot to bind, or
+    /// where the table is too large for its entries' words to be copied.
     pub slot_views: Vec<(u8, u32)>,
 }
 
