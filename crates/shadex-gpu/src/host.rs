@@ -3526,6 +3526,10 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        // What this card takes typed and raw, format by format: said once,
+        // by architecture, so a limitation is recorded beside the card it
+        // was found on rather than assumed of every card.
+        crate::caps::say(&device, adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

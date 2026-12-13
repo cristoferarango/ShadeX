@@ -54,6 +54,11 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     if words[1] != BUFFER || stride > 0 || raw {
         return None;
     }
+    // A card that does not take a raw buffer view has nothing to be shown:
+    // asked once, and said by `crate::caps` (the query is the card's own).
+    if !crate::caps::raw_buffer() {
+        return None;
+    }
     let place = crate::place::place(format)?;
     if !place.whole_dwords() {
         return None;

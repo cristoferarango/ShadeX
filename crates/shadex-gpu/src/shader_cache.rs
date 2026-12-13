@@ -518,6 +518,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             half_accesses: 0,
             dword_views: Vec::new(),
             dword_accesses: 0,
+            offset_views: Vec::new(),
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),

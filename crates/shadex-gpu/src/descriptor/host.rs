@@ -2897,12 +2897,9 @@ fn buffer_view_ok(
             _ => return false,
         }
     };
-    count > 0
-        && first
-            .checked_add(u64::from(count))
-            .and_then(|end| end.checked_mul(element))
-            .is_some_and(|end| end <= width)
-        && (raw || stride > 0 || {
+    let supported = raw
+        || stride > 0
+        || {
             // VKD3D-Proton derives the typed UAV bit from storage images.
             // Buffer UAVs use storage texel buffers, e.g. R32G32B32_FLOAT on RADV.
             let required = if uav && !crate::host::on_wine() {
@@ -2911,7 +2908,21 @@ fn buffer_view_ok(
                 D3D12_FORMAT_SUPPORT1_BUFFER
             };
             buffer_format_support(format).0 & required.0 == required.0
-        })
+        };
+    if supported && uav && !crate::host::on_wine() && stride == 0 && !raw {
+        // The view can be made where `Support1` says so; whether the card
+        // takes a typed load and a typed store through it is `Support2`'s
+        // answer, asked and said here, once per format (a format it cannot
+        // write is one a whole-dword place is served by a raw view of the
+        // same bytes instead, where the title's view can be twinned).
+        crate::caps::note_typed(f);
+    }
+    count > 0
+        && first
+            .checked_add(u64::from(count))
+            .and_then(|end| end.checked_mul(element))
+            .is_some_and(|end| end <= width)
+        && supported
 }
 
 fn buffer_srv_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_SRV, width: u64) -> bool {
@@ -3054,6 +3065,14 @@ pub(crate) mod buffer_null {
     pub(crate) const RAW_REFUSED: u8 = 16;
     pub(crate) const REFUSED: u8 = 17;
     pub(crate) const NOT_WRITABLE: u8 = 18;
+    /// A typed unordered access buffer view of a format the host cannot
+    /// make one of (`D3D12_FEATURE_FORMAT_SUPPORT`: `BUFFER` and
+    /// `TYPED_UNORDERED_ACCESS_VIEW`; `crate::caps` says which, by name).
+    /// D3D12 requires typed UAVs for no format but a few (R32_FLOAT,
+    /// R32_UINT, R32_SINT and the 16-bit ones): a whole-dword place there
+    /// is served by the raw view of the same bytes instead where the
+    /// translation made one, and reads zeros where it did not.
+    pub(crate) const NO_TYPED_UAV: u8 = 21;
     #[cfg(feature = "diagnostics")]
     pub(crate) const STRUCTURED_OFF_16: u8 = 19;
     #[cfg(feature = "diagnostics")]
@@ -3124,9 +3143,19 @@ fn refusal(format: DXGI_FORMAT, first: u64, count: u32, raw: bool, unit: u64, wi
         w::RAW_REFUSED
     } else if f != 0 && crate::resource::family(f) == f && crate::resource::family(f + 1) == f {
         w::TYPELESS
+    } else if !crate::host::on_wine() && !typed_uav_view_supported(format) {
+        w::NO_TYPED_UAV
     } else {
         w::REFUSED
     }
+}
+
+/// Whether `Support1` lets a typed unordered access buffer view of `format`
+/// be made at all (`BUFFER` and `TYPED_UNORDERED_ACCESS_VIEW`): the query
+/// [`buffer_view_ok`] holds a UAV to, asked again where a refusal is named.
+fn typed_uav_view_supported(format: DXGI_FORMAT) -> bool {
+    let required = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    buffer_format_support(format).0 & required.0 == required.0
 }
 
 /// The typed format a typed shader view of a typeless format is made in,
@@ -3883,7 +3912,14 @@ fn typed_store(format: u32) -> bool {
 /// (NVIDIA and B5G5R5A1_UNORM: DXGI_ERROR_INVALID_CALL). Such a view is null
 /// instead: its writes are dropped.
 fn stores(format: u32, unordered: bool) -> bool {
-    if !unordered || typed_store(format) {
+    if !unordered {
+        return true;
+    }
+    if typed_store(format) {
+        // `Support1` lets the view be made; whether the card takes a typed
+        // load and store through it is `Support2`'s answer (`crate::caps`),
+        // said once per format where it differs.
+        crate::caps::note_typed(format);
         return true;
     }
     once!(format, "unordered texture view: in a format the host cannot store, its writes are dropped");
@@ -5948,6 +5984,48 @@ mod tests {
             crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
+    }
+
+    /// A typed unordered access view the card has no support for is named
+    /// for what it is: a format with `BUFFER` but no
+    /// `TYPED_UNORDERED_ACCESS_VIEW` (R32G32_FLOAT on the cards of today,
+    /// hardware and WARP alike) is refused as [`buffer_null::NO_TYPED_UAV`],
+    /// not as a description the host could have taken another way. Every
+    /// whole-dword format the dword lowering names has typed UAV support or
+    /// is said to lack it — nothing is refused silently.
+    #[test]
+    fn a_format_without_typed_uav_says_so() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let mut said = 0;
+        for format in [
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R32G32_UINT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+        ] {
+            let typed = typed_uav_view_supported(format);
+            let uav = crate::caps::uav_of(format.0 as u32, &host.device);
+            assert_eq!(typed, uav.view, "format {}: the two queries disagree", format.0);
+            // (A format with no typed UAV view at all: the refusal carries
+            // its own reason, and the whole-dword path still has the raw
+            // view of the same bytes.)
+            if !typed {
+                let why = refusal(format, 0, 16, false, 4, 4096);
+                assert_eq!(why, buffer_null::NO_TYPED_UAV, "format {}: refusal reason", format.0);
+                said += 1;
+            }
+        }
+        eprintln!(
+            "{}: {} of 5 formats have no typed UAV view ({})",
+            if crate::host::on_wine() { "wine" } else { "host" },
+            said,
+            if said == 0 { "every one does" } else { "named NO_TYPED_UAV" }
+        );
+        let _ = said;
     }
 
     #[test]
