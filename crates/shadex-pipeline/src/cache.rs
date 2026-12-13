@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 
 use crate::Converter;
 
@@ -47,7 +47,36 @@ impl Cache {
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
+    /// A failure to *publish* the conversion is an error here, because a
+    /// caller of this path-only form has nowhere else to get the output;
+    /// [`Self::get_or_translate`] is the form that keeps it.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let made = self.materialize(converter, input)?;
+        match made.unpublished {
+            // The conversion succeeded but could not be published: the bytes
+            // exist only in `made.output`, which this form cannot return.
+            Some(e) => Err(e),
+            None => Ok(made.path),
+        }
+    }
+
+    /// The cached output for `input`, converting it first if needed, as
+    /// bytes. A conversion that cannot be *published* is still returned: the
+    /// conversion cost is already spent, and a cache folder that refuses a
+    /// write (full disk, read-only, a scanner holding the file) must not turn
+    /// a translated shader into a shader that does not translate.
+    pub fn get_or_translate(&self, converter: &dyn Converter, input: &[u8]) -> Result<Vec<u8>> {
+        let made = self.materialize(converter, input)?;
+        if let Some(output) = made.output {
+            return Ok(output);
+        }
+        std::fs::read(&made.path).with_context(|| format!("reading {}", made.path.display()))
+    }
+
+    /// The entry for `input`, converting it when no usable entry is found.
+    /// `output` holds the conversion's own bytes when they could not be
+    /// published, and `unpublished` says why it could not be.
+    fn materialize(&self, converter: &dyn Converter, input: &[u8]) -> Result<Materialized> {
         let looking = shadex_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
@@ -55,13 +84,13 @@ impl Cache {
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+            return Ok(Materialized::published(path.clone()));
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
         if is_usable(&path) {
-            return Ok(path.clone());
+            return Ok(Materialized::published(path.clone()));
         }
         // A zero-length entry can only be torn: converter output is renamed
         // into place after a full write, and is never empty. Drop it so the
@@ -75,24 +104,22 @@ impl Cache {
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = shadex_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return Ok(Materialized::unpublished(e.into(), output));
+        }
         // Write-then-rename so readers never see partial output. A stale
         // `.tmp-*` leftover from a previously crashed process must not
         // poison the conversion: retry with a fresh name on AlreadyExists.
-        let tmp;
-        let mut file = loop {
+        let (tmp, mut file) = loop {
             let candidate = tempfile_in(dir);
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&candidate)
             {
-                Ok(file) => {
-                    tmp = candidate;
-                    break file;
-                }
+                Ok(file) => break (candidate, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Ok(Materialized::unpublished(e.into(), output)),
             }
         };
         // Sync before publishing so a crash cannot leave a renamed entry
@@ -100,16 +127,34 @@ impl Cache {
         let written = file.write_all(&output).and_then(|()| file.sync_all());
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(e) = published {
             let _ = std::fs::remove_file(&tmp);
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if is_usable(&path) {
-                return Ok(path.clone());
+                return Ok(Materialized::published(path.clone()));
             }
+            return Ok(Materialized::unpublished(e.into(), output));
         }
-        published?;
-        Ok(path.clone())
+        Ok(Materialized::published(path.clone()))
+    }
+}
+
+/// A cache entry: where it lives, and the conversion's bytes when those
+/// could not be published there.
+struct Materialized {
+    path: PathBuf,
+    output: Option<Vec<u8>>,
+    unpublished: Option<Error>,
+}
+
+impl Materialized {
+    fn published(path: PathBuf) -> Self {
+        Self { path, output: None, unpublished: None }
+    }
+
+    fn unpublished(e: Error, output: Vec<u8>) -> Self {
+        Self { path: PathBuf::new(), output: Some(output), unpublished: Some(e) }
     }
 }
 
@@ -354,6 +399,27 @@ mod tests {
         let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
         assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn a_cache_that_refuses_the_write_still_yields_the_conversion() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        // The shard folder cannot be created: a file sits where it belongs,
+        // which is how a full, read-only or scanned cache folder fails.
+        let key = CacheKey::new(&converter, b"unpublishable");
+        let shard = cache.path_for(&key).parent().unwrap().to_path_buf();
+        std::fs::write(&shard, b"not a folder").unwrap();
+        assert!(
+            cache.get_or_convert(&converter, b"unpublishable").is_err(),
+            "the path-only form has nowhere to put unpublishable output"
+        );
+        assert_eq!(
+            cache.get_or_translate(&converter, b"unpublishable").unwrap(),
+            b"unpublishable",
+            "a refused write must not turn a translation into a failure"
+        );
     }
 
     #[test]

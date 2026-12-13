@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use shadex_pipeline::{Cache, Converter};
+use shadex_pipeline::{Cache, CacheKey, Converter};
 use shadex_shader::emit::{HostShader, StaticSampler, UserData};
 use shadex_shader::resource::RootIndexedView;
 use shadex_shader::{HwStage, RootType};
@@ -183,25 +183,21 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+        let bytes = cache
+            .get_or_translate(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = shadex_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
+        if let Some(shader) = decode(&bytes) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            tracing::trace!(key = id, "shader cache: {what}");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        tracing::debug!("shader cache: entry unreadable, translated again");
+        let _ = std::fs::remove_file(cache.path_for(&CacheKey::new(&converter, &input)));
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)

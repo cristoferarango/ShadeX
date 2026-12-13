@@ -1041,15 +1041,21 @@ pub(super) fn show(s: &mut State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+/// The background's four corners, measured from the title's own settings
+/// menu as it shows on the console (a 1024 by 576 capture of it: #715276,
+/// #8E4F84, #3F294C and #65496B at this order), so the panel's picture is
+/// the title's rather than another menu's.
+const PLUM_TL: Rgb = (0x71, 0x52, 0x76);
+const PLUM_BL: Rgb = (0x3F, 0x29, 0x4C);
+const PLUM_TR: Rgb = (0x8E, 0x4F, 0x84);
+const PLUM_BR: Rgb = (0x65, 0x49, 0x6B);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
+/// The title's selected row: a light pill that the dark text sits on.
+const IVORY: Rgb = (0xD8, 0xD5, 0xD9);
 const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
 const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
+/// The title's accent, as its own menu draws it (#FF86AF in that capture).
+const PINK: Rgb = (0xFF, 0x86, 0xAF);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";

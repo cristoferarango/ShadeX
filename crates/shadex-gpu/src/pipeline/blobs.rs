@@ -995,6 +995,11 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&header(blob))?;
+            // No `sync_data` here on purpose: a cold load publishes tens of
+            // thousands of blobs, and one flush each costs more than the
+            // power loss it would guard against, whose damage (a header that
+            // no longer matches its payload) the read path already catches
+            // and repairs by compiling that pipeline again.
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));

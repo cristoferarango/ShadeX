@@ -218,9 +218,20 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: it is only when the menu file asks
+/// for it. The panel that looks like the title's own menu (the picture in
+/// its gradient, the tabs along the top, the rows at the left and what a
+/// row picked does at the right) is the one shown when nothing is asked, so
+/// a start with no menu file opens that one; `M` and the style row go back
+/// to the classic panel, and asking for it is kept in the file.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    style_is_classic(value(s, "style").as_deref())
+}
+
+/// `style_is_classic` over what the menu file says: nothing written yet is
+/// the new look, and only `classic` itself asks for the other panel.
+fn style_is_classic(style: Option<&str>) -> bool {
+    style == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -1700,5 +1711,21 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_style_tests {
+    use super::style_is_classic;
+
+    // A start with no menu file must open the panel that looks like the
+    // title's own menu (its picture, its tabs, its rows at the left), not
+    // the classic panel: the file is written on the first change only, so
+    // "nothing written" is what every fresh start reads.
+    #[test]
+    fn a_start_with_no_menu_file_opens_the_panel_like_the_titles_own_menu() {
+        assert!(!style_is_classic(None), "a fresh start opened the classic panel");
+        assert!(!style_is_classic(Some("new")));
+        assert!(style_is_classic(Some("classic")), "the classic panel was lost");
     }
 }
