@@ -1612,63 +1612,41 @@ function Get-ArtBrush([string]$path, [int]$decodeWidth) {
 }
 
 function New-GameArt($game, [bool]$selected, [int]$artHeight = 238, [int]$artWidth = 440) {
-    $splash = Find-GameImage $game.Path $script:artSplash
     $logo   = Find-GameImage $game.Path $script:artLogo
+    $splash = Find-GameImage $game.Path $script:artSplash
 
-    # capa base: degradado propio, por si el juego no trae imagenes
+    # fondo entero (nunca degradado), solo para lo que quede transparente
     $grid = New-Object System.Windows.Controls.Grid
     $grid.ClipToBounds = $true
     $base = New-Object System.Windows.Controls.Border
     $base.Background = Get-CoverBrush $game.Name
     $grid.Children.Add($base) | Out-Null
 
-    if ($splash) {
+    # Un solo logo, cuadrado y grande. Si el juego trae icono, manda el icono;
+    # la portada solo se usa cuando no hay icono. Nunca se pintan las dos cosas.
+    $src = if ($logo) { $logo } else { $splash }
+    if ($src) {
         $paint = New-Object System.Windows.Controls.Border
-        $brush = Get-ArtBrush $splash 680
-        if ($brush) { $paint.Background = $brush }
-        $grid.Children.Add($paint) | Out-Null
-    }
-
-    if ($logo) {
-        $badge = New-Object System.Windows.Controls.Border
-        $brush = Get-ArtBrush $logo 128
+        $brush = Get-ArtBrush $src 680
         if ($brush) {
             $brush.Stretch = [Windows.Media.Stretch]::UniformToFill
-            $badge.Background = $brush
-            $badge.CornerRadius = New-Object System.Windows.CornerRadius(6)
-            $badge.BorderThickness = New-Object System.Windows.Thickness(1)
-            $badge.BorderBrush = [Windows.Media.SolidColorBrush]::new(
-                [Windows.Media.ColorConverter]::ConvertFromString('#66708A'))
-            if ($splash) {
-                # sello del icono arriba a la izquierda, como Xbox
-                $seal = [math]::Max(34, [int]($artHeight * 0.28))
-                $badge.Width = $seal; $badge.Height = $seal
-                $badge.HorizontalAlignment = 'Left'
-                $badge.VerticalAlignment = 'Top'
-                $m = [math]::Max(8, [int]($artHeight * 0.06))
-                $badge.Margin = New-Object System.Windows.Thickness($m, $m, 0, 0)
-            } else {
-                $side = [math]::Max(56, [int]($artHeight * 0.69))
-                $badge.Width = $side; $badge.Height = $side
-                $badge.HorizontalAlignment = 'Center'
-                $badge.VerticalAlignment = 'Center'
-            }
-            $grid.Children.Add($badge) | Out-Null
+            $paint.Background = $brush
         }
-    } elseif (-not $splash) {
+        $grid.Children.Add($paint) | Out-Null
+    } else {
         $letter = New-Object System.Windows.Controls.TextBlock
         $letter.Text = Get-Initials $game.Name
-        $letter.FontSize = [math]::Max(20, [int]($artHeight * 0.32))
+        $letter.FontSize = [math]::Max(20, [int]($artHeight * 0.34))
         $letter.FontWeight = [Windows.FontWeights]::Black
         $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
             [Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
-        $letter.Opacity = 1.0
         $letter.HorizontalAlignment = 'Center'
         $letter.VerticalAlignment = 'Center'
         $grid.Children.Add($letter) | Out-Null
     }
 
     $art = New-Object System.Windows.Controls.Border
+    $art.Width = $artWidth
     $art.Height = $artHeight
     $art.CornerRadius = New-Object System.Windows.CornerRadius(6)
     $art.ClipToBounds = $true
@@ -1756,58 +1734,44 @@ function Update-Carousel {
     }
     $carIndex.Text = if ($list.Count -eq 1) { '1 juego' } else { "$($at + 1) de $($list.Count)" }
 
-    # La tarjeta se reparte el ancho de la fila y crece hasta el alto util
-    # de esa fila: asi siempre se ve completa, sin scroll propio.
+    # Un solo logo, en cuadrado: el lado sale del 60% del alto que tenia la
+    # portada, y el ancho de la tarjeta es ese mismo lado. Se acaba el poster
+    # vertical estirado y el logo repetido.
     $availW = 900
-    $availH = 300
+    $side = 200
     try {
         if ($gameRow -and $gameRow.ActualWidth -gt 200) {
             $availW = [int]$gameRow.ActualWidth - 38
         } elseif ($playScroll -and $playScroll.ActualWidth -gt 200) {
             $availW = [int]$playScroll.ActualWidth - 38
         }
-        # La portada se lleva algo mas de un tercio del alto de la ventana: la
-        # tarjeta se ve entera y la pagina entera se desliza sin barra visible.
-        if ($win.ActualHeight -gt 400) {
-            $availH = [int][math]::Floor($win.ActualHeight * 0.36)
-        }
+        $prevArt = 316
+        if ($win.ActualHeight -gt 400) { $prevArt = [int][math]::Floor($win.ActualHeight * 0.36) }
+        if ($prevArt -lt 190) { $prevArt = 190 }
+        if ($prevArt -gt 340) { $prevArt = 340 }
+        $side = [int][math]::Round($prevArt * 0.6)
     } catch { }
-    if ($availH -lt 190) { $availH = 190 }
-    if ($availH -gt 340) { $availH = 340 }
+    if ($side -lt 180) { $side = 180 }
+    if ($side -gt 260) { $side = 260 }
     if ($availW -lt 320) { $availW = 320 }
-    if ($availH -lt 120) { $availH = 120 }
 
     $count = $list.Count
     $gap = 18
-    # Una sola tarjeta se lleva el ancho (hasta un tope); con varias, se
-    # ponen en fila las que quepan a un ancho comodo de 400 px o mas.
-    if ($count -eq 1) {
-        $cols = 1
-    } else {
-        $cols = [int][math]::Floor($availW / 400)
-        if ($cols -lt 1) { $cols = 1 }
-        if ($cols -gt 3) { $cols = 3 }
-        if ($cols -gt $count) { $cols = $count }
-    }
-    $width = [int][math]::Floor(($availW - ($gap * ($cols - 1))) / $cols)
-    if ($count -eq 1 -and $width -gt 680) { $width = 680 }
+    $width = $side + 12
 
-    # Portada 16:9 del ancho; si no cabe en el alto, manda el alto.
-    $art = [int][math]::Floor(($width - 12) * 9 / 16)
-    if ($art -gt $availH) {
-        $art = $availH
-        # Se estrecha la tarjeta para que la portada siga siendo 16:9.
-        $width = [int][math]::Floor($art * 16 / 9) + 12
-    }
-    if ($width -lt 200) { $width = 200 }
+    # Las que quepan de lado, sin barra horizontal nunca.
+    $cols = [int][math]::Floor(($availW + $gap) / ($width + $gap))
+    if ($cols -lt 1) { $cols = 1 }
+    if ($cols -gt 6) { $cols = 6 }
+    if ($cols -gt $count) { $cols = $count }
 
     $script:cardGap = $gap
     $script:cardCols = $cols
     $script:cardWidth = $width
-    $script:lastFit = @{ w = [int]$availW; h = [int]$availH }
+    $script:lastFit = @{ w = [int]$availW; h = $side }
 
     for ($i = 0; $i -lt $count; $i++) {
-        [void]$gameCards.Children.Add((New-GameCard $list[$i] ($i -eq $at) $width $art))
+        [void]$gameCards.Children.Add((New-GameCard $list[$i] ($i -eq $at) $width $side))
     }
 }
 
