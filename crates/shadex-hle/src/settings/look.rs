@@ -1394,11 +1394,17 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
 
-/// The reference's measures scaled into the picture: `k` reference pixels to one, and the
-/// 16:9 area's corner.
+/// The reference's measures scaled into the picture: `k` reference pixels to one
+/// for heights and sizes, `kx` for the horizontal positions (the full width),
+/// and the area's corner.
 #[derive(Clone, Copy)]
 struct Geo {
     k: f32,
+    /// The horizontal scale: the picture's width over the reference's 1920.
+    /// Kept apart from `k` so a wide picture fills its width instead of
+    /// leaving the 16:9 area's margins empty on either side (a 3440 wide
+    /// picture left 440 pixels each side of the panel).
+    kx: f32,
     ox: f32,
     oy: f32,
     /// The text's own scale ([`TEXTS`]).
@@ -1407,7 +1413,7 @@ struct Geo {
 
 impl Geo {
     fn x(&self, v: f32) -> f32 {
-        self.ox + v * self.k
+        self.ox + v * self.kx
     }
     fn y(&self, v: f32) -> f32 {
         self.oy + v * self.k
@@ -1518,8 +1524,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         return None;
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let k = (h as f32 / 1080.0).max(0.25);
+    // The full width, as the title's own menu uses it: the reference's 1920
+    // stretch across the picture instead of sitting in a 16:9 box.
+    let kx = (w as f32 / 1920.0).max(0.25);
+    let geo = Geo { k, kx, ox: 0.0, oy: 0.0, text: v.text };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
@@ -2069,7 +2078,16 @@ pub(super) mod tests {
     #[ignore = "writes a picture; run with SHADEX_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("SHADEX_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        // The picture's size, so a wide one is checked as the panel is drawn
+        // on it (`SHADEX_MENU_SHOT_SIZE=3440x1440`).
+        let (w, h) = std::env::var("SHADEX_MENU_SHOT_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('x')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+            .unwrap_or((1920, 1080));
+        let (w, h, px) = paint(&sample(false), w, h).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

@@ -1004,7 +1004,15 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF newY = p[2][2] + usmY;
             newY = max(newY, 0.0f);
             const NVF oldY = p[2][2];
-            const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
+            // Local deviation (shadex): a dark pixel beside a bright one --
+            // the water under a bright sky, a chrome edge -- divided by a
+            // luma near 0 and was multiplied by hundreds, and with
+            // NIS_CLAMP_OUTPUT off in linear HDR nothing capped it: the tone
+            // mapping then showed a saturated blue glow on the water. The
+            // correction is the square of the luma's change, so a gain past
+            // this is no sharpening: it is the ratio running away.
+            const NVF kMaxGain = NVF(4.0f);
+            const NVF corr = min((newY * newY + kEps) / (oldY * oldY + kEps), kMaxGain);
             op.x *= corr;
             op.y *= corr;
             op.z *= corr;
