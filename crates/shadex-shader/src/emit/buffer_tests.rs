@@ -326,6 +326,28 @@ mod gpu {
     /// puts ShadeX's own dwords (the wave counter, the write sink) past the
     /// program's LDS.
     fn build_cs_lds(body: &[u32], granules: u32, threads: u32, wave64: bool) -> HostShader {
+        let parts = cs_lds_parts(body, granules, threads, wave64);
+        lowered_checked(parts.0, parts.1, parts.2, parts.3, parts.4, true, |_| {})
+    }
+
+    /// The program [`build_cs_lds`] builds, its translation tried and its
+    /// answer as it comes: for a program the translation refuses (a lane
+    /// mask whose ballot it will not compute, say) the `Unsupported` place,
+    /// documented by the tests that hold it refused rather than mistranslated.
+    fn build_cs_lds_tried(body: &[u32], granules: u32, threads: u32, wave64: bool) -> Result<HostShader, String> {
+        let (native, p, st, res, io) = cs_lds_parts(body, granules, threads, wave64);
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::emit(&c, &native, &p, &st, &io, &res).map_err(|e| format!("{e}"))
+    }
+
+    /// The parts [`build_cs_lds`] hands the translation.
+    #[allow(clippy::type_complexity)]
+    fn cs_lds_parts(
+        body: &[u32],
+        granules: u32,
+        threads: u32,
+        wave64: bool,
+    ) -> (NativeProgram, ir::Program, crate::structure::Structured, resource::Resources, crate::io::Io) {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -377,7 +399,7 @@ mod gpu {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
-        lowered_checked(native, p, st, res, io, true, |_| {})
+        (native, p, st, res, io)
     }
 
     /// `native`'s program lowered (`emitted`: through `emit`'s retries) into
@@ -5467,6 +5489,98 @@ mod gpu {
         // write and the adds were dropped, so it reads 0
         assert_eq!(run_lds(&body(3, 0), &cases), [10 + 64 * 5, 0], "the dword after the adds");
         assert_eq!(run_lds(&body(2, 4), &cases), [10, 0], "what the add returned");
+    }
+
+    /// VOPC `v_cmp_eq_u32 vcc, v<lhs>, k` (`k` an inline constant 0..64).
+    const fn v_cmp_eq_vcc(lhs: u8, k: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | (lhs as u32) << 9 | (128 + k)
+    }
+
+    /// A wave's prefix of ones (`ds_add_rtn_u32` of 1 by every lane) names
+    /// each lane once: what each lane is returned is its own place among the
+    /// lanes that added ([`DS_ADD_RTN_U32`]'s value before the add), so the
+    /// places are 0..63 in some order, and their sum is 2016. The dword then
+    /// holds the 64 ones and the places; returned places with a repeat (or
+    /// all of them 0) would leave another total.
+    #[test]
+    fn a_wave_prefix_of_ones_names_each_lane_once() {
+        let mut body = Vec::new();
+        body.push(vop1(0x001, 7, 128)); // v7 = 0
+        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
+        body.push(S_BARRIER);
+        body.push(vop1(0x001, 6, 129)); // v6 = 1
+        body.extend_from_slice(&ds(DS_ADD_RTN_U32, 3, 6, 1, 0, 0)); // v3 = the place, [v1] += 1
+        body.extend_from_slice(&ds(0x000, 0, 3, 1, 0, 0)); // [v1] += the place
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0)); // v0 = [v1]
+        assert_eq!(run_lds(&body, &[[0, 0, 0, 0]]), [64 + 2016]);
+    }
+
+    /// A loop remaking EXEC from a fresh compare each iteration (the lanes
+    /// whose `i`-th bit of their number is clear), each kept lane counting
+    /// once, is **refused** by the translation, explicitly: the ballot of a
+    /// mask whose lanes are made again at a loop's back edge is not computed
+    /// (`"a lane mask whose lanes depend on its own value"`), and a draw
+    /// that needs that program is dropped rather than shown a mask that is
+    /// not the console's. Held here so that the limit is a known one: the
+    /// day the ballot is computed for it, this test says so (and the
+    /// program's count of `4 * 32 + 64` is what the hardware should then
+    /// read).
+    #[test]
+    fn a_loop_remaking_its_exec_each_iteration_is_refused_not_mistranslated() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&lane_in(2)); // v2 = the lane
+        body.push(vop1(0x001, 7, 128)); // v7 = 0
+        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
+        body.push(S_BARRIER);
+        body.push(vop1(0x001, 6, 129)); // v6 = 1 (outside every mask below)
+        body.push(s_mov_b32(12, 128)); // s12 = i = 0
+        let head = body.len();
+        body.push(vop2(V_LSHRREV_B32, 5, 2, 12)); // v5 = the lane >> i
+        body.push(vop2(V_AND_B32, 5, 5, 129)); // v5 &= 1
+        body.push(v_cmp_eq_vcc(5, 0)); // vcc = (v5 == 0)
+        body.push(s_and_saveexec_vcc(20)); // EXEC &= vcc
+        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0)); // the kept lanes add 1
+        body.push(s_or_exec(20)); // EXEC |= s20
+        body.push(0x8000_0000 | 0x002 << 23 | 12 << 16 | 12 << 8 | 129); // s12 += 1
+        body.push(0xBF00_0000 | 0x004 << 16 | 12 << 8 | 132); // scc = s12 < 4
+        let at = body.len();
+        body.push(0xBF85_0000 | u32::from((head as i16).wrapping_sub(at as i16 + 1) as u16)); // s_cbranch_scc1 head
+        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0)); // every lane, EXEC restored
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0)); // v0 = [v1]
+        let refused = build_cs_lds_tried(&body, 1, 64, true).expect_err("the loop's mask must be refused");
+        assert!(
+            refused.contains("a lane mask"),
+            "the refusal must name the lane mask it will not compute: {refused}"
+        );
+    }
+
+    /// A lane mask made from a value that lanes return from group memory
+    /// (`v_cmp_eq_u32` of `ds_add_rtn`'s own value) is refused the same way
+    /// and for the same reason: the ballot of the mask needs the lanes the
+    /// mask itself decides, which the analysis will not assert. It is a
+    /// documented pending case, not an access that goes unchecked.
+    #[test]
+    fn a_mask_taken_from_what_the_lanes_returned_is_refused_not_mistranslated() {
+        let mut body = Vec::new();
+        body.push(vop1(0x001, 7, 128)); // v7 = 0
+        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
+        body.push(S_BARRIER);
+        body.push(vop1(0x001, 6, 129)); // v6 = 1
+        body.extend_from_slice(&ds(DS_ADD_RTN_U32, 3, 6, 1, 0, 0)); // v3 = the place
+        body.push(v_cmp_eq_vcc(3, 63)); // vcc = (the place == 63)
+        body.push(s_and_saveexec_vcc(20)); // EXEC &= vcc
+        body.extend_from_slice(&v_mov_lit(6, 100));
+        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0));
+        body.push(s_or_exec(20));
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0));
+        let refused = build_cs_lds_tried(&body, 1, 64, true).expect_err("the returned value's mask must be refused");
+        assert!(
+            refused.contains("a lane mask"),
+            "the refusal must name the lane mask it will not compute: {refused}"
+        );
     }
 
     /// VOP2 `op vdst, vsrc1, src0`: `src0` 9 bits (SGPRs 0..127, the
