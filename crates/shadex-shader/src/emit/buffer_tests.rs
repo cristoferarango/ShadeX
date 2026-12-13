@@ -4759,33 +4759,37 @@ mod gpu {
         }
     }
 
-    /// Stage 3.3: the wave reduction the console's compiler emits for a
+    /// Stage 3.3: the wave reductions the console's compiler emits for a
     /// 64-lane sum, run as two host waves of 32 — the DPP tree over each
     /// row of 16 (`row_xmask` 1, 2, 4, 8), `v_permlanex16` to join the two
     /// rows of a half, and `v_readlane` of lanes 0 and 32 added in the
     /// scalar to join the halves — with the lanes outside EXEC held at the
-    /// identity by `v_cndmask`. The sum is of the lanes' own numbers plus
-    /// one; all 64 lanes give 2080, the lower half alone 528, the upper
-    /// 1552.
-    // Ignored: this reproduces a defect. What it finds, in order:
-    //   1. The section's shape is found: with the simulation's per-write
-    //      snapshots (not kept here) the value the section leaves is
-    //      `Red{AddF, lanes: every lane of 64}`. Without them, a step whose
-    //      accumulator register a later step overwrites is marked as
-    //      leaving the section and refused ("a whole-wave section step the
-    //      simulation does not follow").
-    //   2. Taking that shape, what the halves form stores is 0 on the
-    //      hardware adapter and on WARP, for every guard: all 64 lanes,
-    //      the lower half alone and the upper half alone. The same with
-    //      EXEC set to every lane by `s_mov_b64 exec, -1` and no computed
-    //      guard, so it is not the mask that is lost.
-    // Both are why stage 3.3 does not enable the section: a wrong value is
-    // worse than the refusal that is there today.
-    #[ignore = "reproduces a defect: a whole-wave sum over 64 lanes stores 0"]
+    /// identity by `v_cndmask`.
+    ///
+    /// `guard` decides which lanes run: the lanes from `s0` up, the lanes
+    /// below it, or the lanes whose low bit is `s0` (a sparse mask, no half
+    /// of the wave in one piece). `int` reduces with `v_add_nc_u32` (the
+    /// console's own sum for integers) instead of `v_add_f32`, `in_place`
+    /// lets every step overwrite one accumulator the way the compiler
+    /// writes it, `copy` has the section copy its last value into the
+    /// register the code after it reads, and `neg` multiplies the terms by
+    /// -1 as the program comes by them. The reduced value is the lane's
+    /// own number plus one, so both halves hold different values.
+    ///
+    /// The guard compares the lane's raw index (`v1`), and the section
+    /// reduces the lane's number in its own kind (`v6`). Handing the raw
+    /// integer index to `v_add_f32` adds the bit patterns of 1..64 —
+    /// subnormals — and every sum of them is 0, which reads exactly like a
+    /// reducers that loses its lanes; that is what this reproduction did
+    /// before the two registers were told apart.
     #[test]
     fn wave64_reduction_across_halves_on_gpu() {
         const V_MBCNT_LO: u16 = 0x365;
         const V_MBCNT_HI: u16 = 0x366;
+        // Which lanes run.
+        const UP: u8 = 0;
+        const DOWN: u8 = 1;
+        const PARITY: u8 = 2;
         // VOP1 `v_mov_b32 vdst, vsrc` with the DPP16 permutation `ctrl`.
         let dpp = |vdst: u8, vsrc: u8, ctrl: u32| -> [u32; 2] {
             [
@@ -4793,48 +4797,112 @@ mod gpu {
                 ctrl << 8 | 0xF << 24 | 0xF << 28 | u32::from(vsrc),
             ]
         };
-        // v1 = lane + 1; the guard (s0 lanes when `ge`), saved to s[24:25].
-        let body = |le: bool| -> Vec<u32> {
+        let body = |guard: u8, int: bool, in_place: bool, copy: bool, neg: bool| -> Vec<u32> {
+            // `v_add_f32` and `v_add_nc_u32` are VOP2 `0x003` and `0x025`; VOP3
+            // spells the same opcodes with `0x100` added.
+            let add = if int { 0x125u16 } else { 0x103 };
             let mut b = Vec::new();
             b.extend(vop3(V_MBCNT_LO, 1, 193, 128, 0));
             b.extend(vop3(V_MBCNT_HI, 1, 193, vgpr(1), 0));
-            b.extend(vop3(0x125, 1, vgpr(1), 128 + 1, 0)); // v_add_nc_u32 v1, v1, 1
-            // v_cmp_le_u32 vcc, s0, v1: the lanes from s0 up (`le`), or
-            // v_cmp_gt_u32 vcc, s0, v1: the lanes below s0.
-            b.push(0x7C00_0000 | (if le { 0xC3 } else { 0xC4 }) << 17 | 1 << 9 | 0);
-            b.push(0xBE80_0000 | 24 << 16 | 0x24 << 8 | 106); // s_and_saveexec_b64 s[24:25], vcc
-            // The section: every lane runs, the guard saved in s[20:21]. Each
-            // step writes a register of its own, so no value of a register
-            // that the section overwrites is read outside it.
-            b.push(0xBE80_0000 | 20 << 16 | 0x25 << 8 | 193); // s_or_saveexec_b64 s[20:21], -1
-            b.extend(vop3(0x101, 2, 128, vgpr(1), sgpr(20))); // v_cndmask_b32 v2, 0, v1, s[20:21]
-            let steps = [(0x161u32, 2u8, 4u8), (0x162, 4, 5), (0x164, 5, 6), (0x168, 6, 7)];
-            for (ctrl, from, to) in steps {
-                b.extend(dpp(3, from, ctrl));
-                b.push(vop2(0x003, to, 3, vgpr(from))); // v_add_f32 v<to>, v<from>, v3
+            // v1 = the console lane; v6 = lane + 1 as the wave's own kind.
+            if int {
+                b.extend(vop3(0x125, 6, 128 + 1, vgpr(1), 0)); // v_add_nc_u32 v6, 1, v1
+            } else {
+                b.push(vop1(0x006, 6, vgpr(1))); // v_cvt_f32_u32 v6, v1
+                b.push(vop2(0x003, 6, 6, 242)); // v_add_f32 v6, 1.0, v6
+                if neg {
+                    b.push(vop2(0x008, 6, 6, 243)); // v_mul_f32 v6, -1.0, v6
+                }
             }
-            b.extend(vop3(0x378, 0, vgpr(7), 193, 193)); // v_permlanex16_b32 v0, v7, -1, -1
-            b.push(vop2(0x003, 4, 0, vgpr(7))); // v_add_f32 v4, v7, v0
-            b.extend(vop3(0x360, 22, vgpr(4), 128, 0)); // v_readlane_b32 s22, v4, 0
-            b.extend(vop3(0x360, 23, vgpr(4), 128 + 32, 0)); // v_readlane_b32 s23, v4, 32
-            b.extend(vop3(0x103, 5, sgpr(22), sgpr(23), 0)); // v_add_f32 v5, s22, s23
+            match guard {
+                UP => {
+                    b.push(0x7C00_0000 | 0xC3 << 17 | 1 << 9 | 0); // v_cmp_le_u32 vcc, s0, v1
+                }
+                DOWN => {
+                    b.push(0x7C00_0000 | 0xC4 << 17 | 1 << 9 | 0); // v_cmp_gt_u32 vcc, s0, v1
+                }
+                _ => {
+                    b.extend(vop3(0x11b, 3, vgpr(1), 128 + 1, 0)); // v_and_b32 v3, v1, 1
+                    b.push(0x7C00_0000 | 0xC2 << 17 | 3 << 9 | 0); // v_cmp_eq_u32 vcc, s0, v3
+                }
+            }
+            b.push(0xBE80_0000 | 24 << 16 | 0x24 << 8 | 106); // s_and_saveexec_b64 s[24:25], vcc
+            // The section: every lane runs, the guard saved in s[20:21].
+            b.push(0xBE80_0000 | 20 << 16 | 0x25 << 8 | 193); // s_or_saveexec_b64 s[20:21], -1
+            b.extend(vop3(0x101, 2, 128, vgpr(6), sgpr(20))); // v_cndmask_b32 v2, 0, v6, s[20:21]
+            if in_place {
+                for ctrl in [0x161u32, 0x162, 0x164, 0x168] {
+                    b.extend(dpp(7, 2, ctrl));
+                    b.extend(vop3(add, 2, vgpr(7), vgpr(2), 0)); // v<add> v2, v7, v2
+                }
+                b.extend(vop3(0x378, 7, vgpr(2), 193, 193)); // v_permlanex16_b32 v7, v2, -1, -1
+                b.extend(vop3(add, 2, vgpr(7), vgpr(2), 0)); // v<add> v2, v7, v2
+                b.extend(vop3(0x360, 22, vgpr(2), 128, 0)); // v_readlane_b32 s22, v2, 0
+                b.extend(vop3(0x360, 23, vgpr(2), 128 + 32, 0)); // v_readlane_b32 s23, v2, 32
+            } else {
+                // A register of its own for every step.
+                let steps = [(0x161u32, 2u8, 3u8), (0x162, 3, 4), (0x164, 4, 5), (0x168, 5, 5)];
+                for (ctrl, from, to) in steps {
+                    b.extend(dpp(7, from, ctrl));
+                    b.extend(vop3(add, to, vgpr(7), vgpr(from), 0)); // v<add> v<to>, v7, v<from>
+                }
+                b.extend(vop3(0x378, 7, vgpr(5), 193, 193)); // v_permlanex16_b32 v7, v5, -1, -1
+                b.extend(vop3(add, 5, vgpr(7), vgpr(5), 0)); // v<add> v5, v7, v5
+                b.extend(vop3(0x360, 22, vgpr(5), 128, 0)); // v_readlane_b32 s22, v5, 0
+                b.extend(vop3(0x360, 23, vgpr(5), 128 + 32, 0)); // v_readlane_b32 s23, v5, 32
+            }
+            if copy {
+                b.extend(vop3(add, 5, sgpr(22), sgpr(23), 0)); // v<add> v5, s22, s23
+                b.push(vop1(0x001, 0, vgpr(5))); // v_mov_b32 v0, v5
+            } else {
+                b.extend(vop3(add, 0, sgpr(22), sgpr(23), 0)); // v<add> v0, s22, s23
+            }
             b.push(0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20); // s_mov_b64 exec, s[20:21]
             b.push(0xBE80_0000 | 126 << 16 | 0x04 << 8 | 24); // s_mov_b64 exec, s[24:25]
-            b.push(vop1(0x001, 0, vgpr(5)));
             b
         };
-        let cases = [[0, 0, 0, 0], [32, 0, 0, 0], [64, 0, 0, 0]];
-
         let bits = |f: f32| f.to_bits();
+        // 1 + 2 + .. + n, and the same sum with only the lanes a guard holds.
+        let up = [[0, 0, 0, 0], [32, 0, 0, 0], [64, 0, 0, 0]];
         assert_eq!(
-            run_lds(&body(true), &cases),
+            run_lds(&body(UP, false, false, false, false), &up),
             [bits(2080.0), bits(1552.0), 0],
-            "the sum over both halves, the upper half only, and no lane at all"
+            "float: both halves, the upper half only, and no lane at all"
         );
         assert_eq!(
-            run_lds(&body(false), &cases),
+            run_lds(&body(DOWN, false, false, false, false), &up),
             [0, bits(528.0), bits(2080.0)],
-            "no lane, the lower half only, and every lane"
+            "float: no lane, the lower half only, and every lane"
+        );
+        assert_eq!(
+            run_lds(&body(PARITY, false, false, false, false), &[[0, 0, 0, 0], [1, 0, 0, 0]]),
+            [bits(1024.0), bits(1056.0)],
+            "float: the even lanes, then the odd ones"
+        );
+        assert_eq!(
+            run_lds(&body(UP, false, true, false, false), &up),
+            [bits(2080.0), bits(1552.0), 0],
+            "float, one accumulator: both halves, the upper, none"
+        );
+        assert_eq!(
+            run_lds(&body(UP, false, true, true, false), &up),
+            [bits(2080.0), bits(1552.0), 0],
+            "float: the section copies its last value before leaving"
+        );
+        assert_eq!(
+            run_lds(&body(UP, false, false, false, true), &up),
+            [bits(-2080.0), bits(-1552.0), 0],
+            "float, negated terms: both halves, the upper, none"
+        );
+        assert_eq!(
+            run_lds(&body(UP, true, false, false, false), &up),
+            [2080, 1552, 0],
+            "integer: both halves, the upper half only, and no lane at all"
+        );
+        assert_eq!(
+            run_lds(&body(PARITY, true, true, false, false), &[[0, 0, 0, 0], [1, 0, 0, 0]]),
+            [1024, 1056],
+            "integer, one accumulator, a sparse mask: the even lanes, then the odd ones"
         );
     }
 
