@@ -15858,15 +15858,19 @@ impl Meter {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             let (hitches, longest_hitch) = crate::hitch::take_summary();
+            // The 99.9th percentile as well as the 99th: the 1% low and the
+            // 0.1% low of the frame rate, which a session is judged by
+            // beside its mean.
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
+                 {:.1}, 99.9th {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
                  frames over the hitch threshold since the last line: {}, the longest of them {:.1} ms",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
                 at(&times, 0.95),
                 at(&times, 0.99),
+                at(&times, 0.999),
                 at(&times, 1.0),
                 at(&steps, 0.5),
                 at(&steps, 0.95),
