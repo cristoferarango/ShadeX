@@ -1298,6 +1298,128 @@ function Get-Initials([string]$name) {
     return (($words[0][0].ToString() + $words[1][0].ToString()).ToUpperInvariant())
 }
 
+# El juego trae sus propias imagenes: splash 1920x1080 y logo cuadrado.
+# Se busca primero en la carpeta del juego y luego un nivel arriba.
+$script:artSplash = @('xbs_splash.*', '*splash*.png', '*splash*.jpg', '*keyart*.*', '*cover*.*', 'boxart*.*')
+$script:artLogo   = @('xbs_logo_480.*', 'xbs_logo_150.*', 'xbs_logo_store.*', 'xbs_logo_44.*',
+                      'xbs_logo*.*', '*logo*.png', '*logo*.ico', '*.ico')
+$script:artCache  = @{}
+$script:artFound  = @{}
+
+function Find-GameImage([string]$dir, [string[]]$patterns) {
+    $cacheKey = "$dir|$($patterns[0])"
+    if ($script:artFound.ContainsKey($cacheKey)) { return $script:artFound[$cacheKey] }
+    $roots = @($dir)
+    $up = Split-Path -Parent $dir
+    if ($up -and (Test-Path -LiteralPath $up)) { $roots += $up }
+    foreach ($pat in $patterns) {
+        foreach ($root in $roots) {
+            $hit = $null
+            try {
+                $hit = Get-ChildItem -LiteralPath $root -File -Filter $pat -ErrorAction SilentlyContinue |
+                       Sort-Object Length -Descending | Select-Object -First 1
+            } catch { }
+            if ($hit) {
+                $script:artFound[$cacheKey] = $hit.FullName
+                return $hit.FullName
+            }
+        }
+    }
+    $script:artFound[$cacheKey] = $null
+    return $null
+}
+
+function Get-ArtSource([string]$path, [int]$decodeWidth) {
+    $key = "$path|$decodeWidth"
+    if ($script:artCache.ContainsKey($key)) { return $script:artCache[$key] }
+    try {
+        $bi = New-Object System.Windows.Media.Imaging.BitmapImage
+        $bi.BeginInit()
+        $bi.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $bi.CreateOptions = [System.Windows.Media.Imaging.BitmapCreateOptions]::IgnoreImageCache
+        $bi.UriSource = New-Object System.Uri($path)
+        if ($decodeWidth -gt 0) { $bi.DecodePixelWidth = $decodeWidth }
+        $bi.EndInit()
+        $bi.Freeze()
+        $script:artCache[$key] = $bi
+        return $bi
+    } catch {
+        $script:artCache[$key] = $null
+        return $null
+    }
+}
+
+function Get-ArtBrush([string]$path, [int]$decodeWidth) {
+    $src = Get-ArtSource $path $decodeWidth
+    if (-not $src) { return $null }
+    $br = New-Object System.Windows.Media.ImageBrush
+    $br.ImageSource = $src
+    $br.Stretch = [Windows.Media.Stretch]::UniformToFill
+    return $br
+}
+
+function New-GameArt($game, [bool]$selected) {
+    $splash = Find-GameImage $game.Path $script:artSplash
+    $logo   = Find-GameImage $game.Path $script:artLogo
+
+    # capa base: degradado propio, por si el juego no trae imagenes
+    $grid = New-Object System.Windows.Controls.Grid
+    $grid.ClipToBounds = $true
+    $base = New-Object System.Windows.Controls.Border
+    $base.Background = Get-CoverBrush $game.Name
+    $grid.Children.Add($base) | Out-Null
+
+    if ($splash) {
+        $paint = New-Object System.Windows.Controls.Border
+        $brush = Get-ArtBrush $splash 400
+        if ($brush) { $paint.Background = $brush }
+        $grid.Children.Add($paint) | Out-Null
+    }
+
+    if ($logo) {
+        $badge = New-Object System.Windows.Controls.Border
+        $brush = Get-ArtBrush $logo 128
+        if ($brush) {
+            $brush.Stretch = [Windows.Media.Stretch]::UniformToFill
+            $badge.Background = $brush
+            $badge.CornerRadius = New-Object System.Windows.CornerRadius(6)
+            $badge.BorderThickness = New-Object System.Windows.Thickness(1)
+            $badge.BorderBrush = [Windows.Media.SolidColorBrush]::new(
+                [Windows.Media.ColorConverter]::ConvertFromString('#66708A'))
+            if ($splash) {
+                # sello pequeno arriba a la izquierda, como Xbox
+                $badge.Width = 32; $badge.Height = 32
+                $badge.HorizontalAlignment = 'Left'
+                $badge.VerticalAlignment = 'Top'
+                $badge.Margin = New-Object System.Windows.Thickness(8, 8, 0, 0)
+            } else {
+                $badge.Width = 84; $badge.Height = 84
+                $badge.HorizontalAlignment = 'Center'
+                $badge.VerticalAlignment = 'Center'
+            }
+            $grid.Children.Add($badge) | Out-Null
+        }
+    } elseif (-not $splash) {
+        $letter = New-Object System.Windows.Controls.TextBlock
+        $letter.Text = Get-Initials $game.Name
+        $letter.FontSize = 38
+        $letter.FontWeight = [Windows.FontWeights]::Black
+        $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
+            [Windows.Media.ColorConverter]::ConvertFromString('#7FA6E8'))
+        $letter.Opacity = 0.85
+        $letter.HorizontalAlignment = 'Center'
+        $letter.VerticalAlignment = 'Center'
+        $grid.Children.Add($letter) | Out-Null
+    }
+
+    $art = New-Object System.Windows.Controls.Border
+    $art.Height = 104
+    $art.CornerRadius = New-Object System.Windows.CornerRadius(6)
+    $art.ClipToBounds = $true
+    $art.Child = $grid
+    return $art
+}
+
 function New-GameCard($game, [bool]$selected) {
     $card = New-Object System.Windows.Controls.Button
     $card.Width = 178
@@ -1318,24 +1440,8 @@ function New-GameCard($game, [bool]$selected) {
 
     $inner = New-Object System.Windows.Controls.StackPanel
 
-    # portada
-    $art = New-Object System.Windows.Controls.Border
-    $art.Height = 108
-    $art.CornerRadius = New-Object System.Windows.CornerRadius(6)
-    $art.Background = Get-CoverBrush $game.Name
-    $art.ClipToBounds = $true
-
-    $letter = New-Object System.Windows.Controls.TextBlock
-    $letter.Text = Get-Initials $game.Name
-    $letter.FontSize = 38
-    $letter.FontWeight = [Windows.FontWeights]::Black
-    $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
-        [Windows.Media.ColorConverter]::ConvertFromString('#7FA6E8'))
-    $letter.Opacity = 0.85
-    $letter.HorizontalAlignment = 'Center'
-    $letter.VerticalAlignment = 'Center'
-    $art.Child = $letter
-    [void]$inner.Children.Add($art)
+    # portada: imagen del juego (splash + logo) o degradado con iniciales
+    [void]$inner.Children.Add((New-GameArt $game $selected))
 
     # nombre
     $title = New-Object System.Windows.Controls.TextBlock
