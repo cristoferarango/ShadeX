@@ -694,6 +694,23 @@ fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
 
 #[cfg(test)]
 #[test]
+fn an_empty_folder_is_flagged_for_the_panel() {
+    // What a deploy that emptied the folder looked like: the title then ran
+    // every ray traced program's console walk, and the cars that reflect
+    // them burned white. The panel shows the flag as a row.
+    let dir = std::env::temp_dir().join(format!("shadex-shader-replace-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    NO_REPLACEMENTS.store(false, Relaxed);
+    let files = read(&dir).expect("a readable folder");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(no_replacements(), "an empty folder is flagged for the panel");
+    NO_REPLACEMENTS.store(false, Relaxed);
+    assert!(!no_replacements());
+}
+
+#[cfg(test)]
+#[test]
 fn sources_beside_the_compiled_files_are_not_replacements_and_are_not_refused() {
     // A package's folder holds each translation's sources for reading besides
     // its `.dxil`; asking `load` about one refuses it by name, which put a
