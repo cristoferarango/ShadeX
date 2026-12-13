@@ -17455,6 +17455,37 @@ impl<'a> Lower<'a> {
     /// Floats go as floats (a unorm or snorm view converts them, as the
     /// hardware's typed store does); integers as the dwords they are (a view
     /// of 8 or 16 bits a channel takes the low bits of each).
+    ///
+    /// DXIL's typed UAV store carries a write mask but the validator refuses
+    /// one that leaves any of the view's four channels alone, so a store of
+    /// fewer channels reads the whole element first, puts the read channels
+    /// its opcode does not name back, and stores all four: a read-modify-write
+    /// the console's `buffer_store_format_x` does not do (it writes the bytes
+    /// of its own channels under their byte enables and leaves the others
+    /// untouched). The two differ only when two *waves* write different
+    /// channels of one element at the same time: the console lands both,
+    /// while here the second store can put back the first's other channels as
+    /// it found them, losing that first update if it ran its load between the
+    /// first wave's load and its store. Lanes of one wave cannot interleave
+    /// (a wave runs an instruction to completion, and a store of another
+    /// instruction or under another guard is a different instruction the
+    /// wave reaches afterwards), so only a race between waves is exposed, and
+    /// a title that writes different channels of one element from different
+    /// groups at once is relying on byte enables the host cannot express
+    /// through a typed UAV.
+    ///
+    /// The exact repair, if a title needs it, is a per-place dword layout for
+    /// the typed views whose partial stores are lowered (the way
+    /// [`super::Lower::places_read_as_halves`] names the views read as
+    /// halves): with the element's channel widths known, a store of the
+    /// channels that are whole dwords is a `bufferStore` of that dword's
+    /// bytes through a raw view of the same handle, which writes exactly the
+    /// console's byte enables and needs no read. Packed channels (the bytes of
+    /// one dword) would still need the view's conversion, and would keep the
+    /// read-modify-write and this limitation. Nothing here can tell the
+    /// channel widths of a view picked from a table at run time, so the
+    /// repair is a compile-time choice per place and a host check that the
+    /// title's descriptor still has that layout.
     #[allow(clippy::too_many_arguments)]
     fn typed_store(
         &mut self,
