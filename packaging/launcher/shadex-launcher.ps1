@@ -1326,6 +1326,19 @@ function Find-GameImage([string]$dir, [string[]]$patterns) {
         }
     }
     $script:artFound[$cacheKey] = $null
+
+    # ultimo recurso: el juego puede guardar su arte en una subcarpeta
+    foreach ($pat in $patterns) {
+        $hit = $null
+        try {
+            $hit = Get-ChildItem -LiteralPath $dir -File -Recurse -Depth 2 -Filter $pat -ErrorAction SilentlyContinue |
+                   Sort-Object Length -Descending | Select-Object -First 1
+        } catch { }
+        if ($hit) {
+            $script:artFound[$cacheKey] = $hit.FullName
+            return $hit.FullName
+        }
+    }
     return $null
 }
 
