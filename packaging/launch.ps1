@@ -274,14 +274,16 @@ if ($askedScale -and $askedScale -ne 'auto') {
         throw "options.ini: upscaler_mode is auto or one of $($allScales.Text -join ', '), not $askedScale"
     }
 } else {
-    # La regla que pidio el usuario: en un panel de clase 1440p se renderiza
-    # 1:1 (nada de reescalar hacia arriba y difuminar); en un panel 4K se
-    # renderiza 1440p de verdad (2560x1440) y el upscaler lo lleva al 4K.
+    # La regla que pidio el usuario: en un panel de clase 1440p se renderiza a
+    # la escala mas alta que sostiene los 30 fps (medido en este equipo:
+    # native 1:1 bajaba a 17-20 fps con la GPU al 100%, ultra quality los
+    # sostiene); en un panel 4K se renderiza 1440p de verdad (2560x1440) y el
+    # upscaler lo lleva al 4K. "native" queda como eleccion a mano.
     $targetLow  = 2.2e6
     $renderPixels = { param($s) ($outSize.W * $s) * ($outSize.H * $s) }
     if ($panelPixels -le 5.6e6) {
-        # 1440p o menos: nativo 1:1. El upscaler solo hace de antialiasing.
-        $outScale = $allScales | Where-Object { $_.Text -eq 'native' } | Select-Object -First 1
+        # 1440p o menos: la escala mas alta por debajo de 1:1.
+        $outScale = $scaleChoices | Select-Object -First 1
     } else {
         # 4K o mas: la escala cuyo render queda mas cerca de 2560x1440, nunca
         # por debajo de 2,2 MP (que es lo que ya se veia blando).

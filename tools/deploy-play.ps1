@@ -26,14 +26,50 @@ Start-Sleep -Seconds 1
 Copy-Item -LiteralPath $exe -Destination (Join-Path $bin 'shadex.exe') -Force
 Copy-Item -LiteralPath $exe -Destination (Join-Path $bin 'larp.exe') -Force
 
-# Sync HLSL sources used to rebuild replace DXIL (bin already has compiled .dxil).
-$srcReplace = Join-Path $repo 'shaders\replace'
+# The compiled replacements themselves (`target\shader-replace`). The HLSL
+# sources are not copied in: the folder is read as replacements and a `.hlsl`
+# is not one (it is refused by name, and a package's 100 of them put 100
+# warnings on every start). They live in `shaders\replace` in the repo.
+$builtReplace = Join-Path $repo 'target\shader-replace'
 $dstReplace = Join-Path $bin 'shader-replace'
-if (Test-Path -LiteralPath $srcReplace) {
+if (Test-Path -LiteralPath $builtReplace) {
     New-Item -ItemType Directory -Force -Path $dstReplace | Out-Null
-    # Keep existing .dxil; copy any newer sidecar docs/HLSL for reference if present.
-    Get-ChildItem -LiteralPath $srcReplace -File -Filter '*.hlsl' -ErrorAction SilentlyContinue |
-        ForEach-Object { Copy-Item $_.FullName (Join-Path $dstReplace $_.Name) -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem -LiteralPath $builtReplace -File -Filter '*.dxil' |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $dstReplace $_.Name) -Force }
+    foreach ($side in @('*.views', '*.interface')) {
+        Get-ChildItem -LiteralPath $builtReplace -File -Filter $side |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $dstReplace $_.Name) -Force }
+    }
+    foreach ($sub in @('heap-2097152', 'nvidia-od', 'rt-counts')) {
+        $from = Join-Path $builtReplace $sub
+        if (Test-Path -LiteralPath $from) {
+            $to = Join-Path $dstReplace $sub
+            New-Item -ItemType Directory -Force -Path $to | Out-Null
+            Get-ChildItem -LiteralPath $from -File -Filter '*.dxil' |
+                ForEach-Object { Copy-Item $_.FullName (Join-Path $to $_.Name) -Force }
+            Get-ChildItem -LiteralPath $from -File -Filter '*.views' -ErrorAction SilentlyContinue |
+                ForEach-Object { Copy-Item $_.FullName (Join-Path $to $_.Name) -Force }
+            $deep = Join-Path $from 'heap-2097152'
+            if (Test-Path -LiteralPath $deep) {
+                $toDeep = Join-Path $to 'heap-2097152'
+                New-Item -ItemType Directory -Force -Path $toDeep | Out-Null
+                Get-ChildItem -LiteralPath $deep -File -Filter '*.dxil' |
+                    ForEach-Object { Copy-Item $_.FullName (Join-Path $toDeep $_.Name) -Force }
+            }
+        }
+    }
+}
+# A package carried a copy of the sources before: take them out, so the folder
+# holds only what the engine reads. Matched by extension in the loop, never
+# with -Include: `-Include` beside -LiteralPath keeps no filter and deletes
+# every file of the folder (it did, once, and the title then ran its ray
+# tracing with no replacement at all: cars burned white).
+Get-ChildItem -LiteralPath $dstReplace -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in @('.hlsl', '.hlsli') } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+$kept = @(Get-ChildItem -LiteralPath $dstReplace -Recurse -File -ErrorAction SilentlyContinue)
+if (-not ($kept | Where-Object { $_.Extension -eq '.dxil' })) {
+    throw "deploy: $dstReplace has no .dxil after the copy; the title would run without its ray tracing replacements"
 }
 
 $buildTxt = Join-Path $PlayRoot 'BUILD.txt'

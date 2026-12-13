@@ -21,8 +21,9 @@
 //! checked against the container's `PSV0` at the program's first use.
 //!
 //! The folder is read once per process, at [`open`]; every file is checked
-//! then and a file that is not a usable container is refused with one
-//! line. A refused file, or a replacement whose bindings the host does not
+//! then and a file that is not a usable container is refused, one line per
+//! reason with the count and the first file beside the compiled ones
+//! ([`is_source_ext`]). A refused file, or a replacement whose bindings the host does not
 //! declare, leaves the translation in place, as does one whose program uses
 //! native 16-bit types (`float16_t`, `SFI0`) on a host device without native
 //! 16-bit shader operations ([`device_refusal`]).
@@ -43,10 +44,10 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use shadex_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use shadex_shader::emit::{
@@ -186,6 +187,17 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// The folder was read and held nothing usable: every program runs as
+/// translated, and the ray traced shadows and reflections walk structures
+/// nothing builds (the picture burns its highlights on what reflects them).
+/// The F9 panel shows it.
+static NO_REPLACEMENTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the replacements' folder was read and held nothing usable
+/// ([`NO_REPLACEMENTS`]).
+pub fn no_replacements() -> bool {
+    NO_REPLACEMENTS.load(Relaxed)
+}
 
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes
@@ -441,10 +453,29 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
+    // A translation's sources kept beside the compiled file to be read (a
+    // package's folder often has them, `deploy-play.ps1` used to copy them):
+    // they are not replacements, and asking `load` about one refuses it by
+    // name, which put a hundred warnings on every start. Left out here, and
+    // still counted in `names` so a folder of sources alone gets the hint
+    // [`nothing_usable`] gives.
+    let (sources, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.extension().is_some_and(|e| is_source_ext(e.to_string_lossy().as_ref())));
+    if !sources.is_empty() {
+        tracing::debug!(
+            count = sources.len(),
+            "shader replacements: sources and notes beside the compiled files, not replacements"
+        );
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // A refusal is worth a line of its own when there are a few; a package
+    // with many damaged or half-written files is one line per reason, with
+    // the count and the first file, not one per file.
+    let mut refusals: BTreeMap<String, (u64, PathBuf)> = BTreeMap::new();
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -452,9 +483,17 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
             Err(why) => {
                 refused += 1;
-                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+                let at = refusals.entry(why).or_insert_with(|| (0, path.clone()));
+                at.0 += 1;
             }
         }
+    }
+    for (why, (count, first)) in &refusals {
+        tracing::warn!(
+            file = %first.display(),
+            count,
+            "shader replacement refused: {why}; the translation is used"
+        );
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -520,7 +559,12 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     if let Some(why) = nothing_usable(files.len(), &names) {
+        // Said twice on purpose: `warn` is for a person reading the log, and
+        // the flag puts it in the F9 panel, where a picture that burns its
+        // highlights (cars, mirrors: the ray traced lighting with no
+        // replacement walks structures nothing builds) is seen while playing.
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+        NO_REPLACEMENTS.store(true, Relaxed);
     }
     Ok(files)
 }
@@ -601,6 +645,15 @@ fn is_hlsl(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
 }
 
+/// Whether `ext` (a file's extension) is a translation's source or a note
+/// kept beside the compiled files, and so never a replacement: `hlsl` and
+/// `hlsli` (the sources a replacement is built from), `txt` and `md` (a
+/// package's note). A folder of a package holds them next to the `.dxil` it
+/// is read for, and asking [`load`] about one refuses it by name.
+fn is_source_ext(ext: &str) -> bool {
+    ["hlsl", "hlsli", "txt", "md"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 /// Why a folder that gave no usable replacement deserves a warning: every
 /// program then runs as translated, and the ray tracing programs among them
 /// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
@@ -637,6 +690,34 @@ fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     assert_eq!(nothing_usable(85, &sources), None);
     // Any case of the extension.
     assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+}
+
+#[cfg(test)]
+#[test]
+fn sources_beside_the_compiled_files_are_not_replacements_and_are_not_refused() {
+    // A package's folder holds each translation's sources for reading besides
+    // its `.dxil`; asking `load` about one refuses it by name, which put a
+    // hundred warnings on every start of a folder of 100 replacements.
+    for ext in ["hlsl", "HLSL", "hlsli", "txt", "md"] {
+        assert!(is_source_ext(ext), "{ext} is a source or a note");
+    }
+    for ext in ["dxil", "views", "interface", "DXIL"] {
+        assert!(!is_source_ext(ext), "{ext} is a replacement's own file");
+    }
+    // The folder's read leaves the sources out, and a folder of sources alone
+    // still gets the hint saying what they are.
+    let dir = std::env::temp_dir().join(format!("shadex-shader-replace-mixed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.hlsli", "README.md"] {
+        std::fs::write(dir.join(name), b"// source, not a container").unwrap();
+    }
+    let files = read(&dir).expect("a readable folder");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let hint = nothing_usable(files.len(), &file_names(&paths));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(hint.as_ref().is_some_and(|w| w.contains("1 HLSL sources")), "{hint:?}");
 }
 
 #[cfg(test)]

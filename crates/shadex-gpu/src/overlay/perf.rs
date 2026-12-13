@@ -566,6 +566,13 @@ mod sampler {
                 },
                 if each > 1 { Tone::Rgb(GENERATED) } else { Tone::Dim },
             ));
+            // The replacements' folder held nothing usable: every ray traced
+            // program runs its walks of structures that nothing builds, and
+            // what reflects them burns its highlights (cars, mirrors). Shown
+            // here because it is seen while playing, long before a log is.
+            if crate::shader_replace::no_replacements() {
+                rows.push(line("RT", "sin repuestos: se quema", Tone::Fixed));
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
