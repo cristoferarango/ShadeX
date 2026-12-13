@@ -803,80 +803,14 @@ function Format-Bytes($mb) {
 
                     <Border Style="{StaticResource Card}">
                       <StackPanel>
-                        <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold" Margin="0,0,0,14"/>
-
-                        <Grid Margin="0,0,0,10">
-                          <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190"/>
-                            <ColumnDefinition Width="*"/>
-                          </Grid.ColumnDefinitions>
-                          <StackPanel Grid.Column="0">
-                            <TextBlock Text="Monitor" Style="{StaticResource Value}"/>
-                            <TextBlock Text="detectado al abrir" Style="{StaticResource Whisper}"/>
-                          </StackPanel>
-                          <TextBlock x:Name="QuickMonitor" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
-                                     VerticalAlignment="Center"/>
+                        <Grid Margin="0,0,0,12">
+                          <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold"/>
+                          <TextBlock Text="Pulsa una tarjeta para cambiarla" Style="{StaticResource Whisper}"
+                                     HorizontalAlignment="Right" VerticalAlignment="Center"/>
                         </Grid>
-
-                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
-
-                        <Grid Margin="0,10">
-                          <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190"/>
-                            <ColumnDefinition Width="*"/>
-                          </Grid.ColumnDefinitions>
-                          <StackPanel Grid.Column="0">
-                            <TextBlock Text="Salida" Style="{StaticResource Value}"/>
-                            <TextBlock Text="lo que presenta" Style="{StaticResource Whisper}"/>
-                          </StackPanel>
-                          <TextBlock x:Name="QuickOutput" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
-                                     VerticalAlignment="Center"/>
-                        </Grid>
-
-                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
-
-                        <Grid Margin="0,10">
-                          <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190"/>
-                            <ColumnDefinition Width="*"/>
-                          </Grid.ColumnDefinitions>
-                          <StackPanel Grid.Column="0">
-                            <TextBlock Text="Render interno" Style="{StaticResource Value}"/>
-                            <TextBlock Text="antes del upscaler" Style="{StaticResource Whisper}"/>
-                          </StackPanel>
-                          <TextBlock x:Name="QuickRender" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
-                                     VerticalAlignment="Center"/>
-                        </Grid>
-
-                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
-
-                        <Grid Margin="0,10">
-                          <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190"/>
-                            <ColumnDefinition Width="*"/>
-                          </Grid.ColumnDefinitions>
-                          <StackPanel Grid.Column="0">
-                            <TextBlock Text="Iluminacion" Style="{StaticResource Value}"/>
-                            <TextBlock Text="Ray Traced Global Illumination" Style="{StaticResource Whisper}"/>
-                          </StackPanel>
-                          <TextBlock Grid.Column="1" Text="Alta"
-                                     Style="{StaticResource Fact}" VerticalAlignment="Center" TextWrapping="Wrap"/>
-                        </Grid>
-
-                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
-
-                        <Grid Margin="0,10,0,0">
-                          <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="190"/>
-                            <ColumnDefinition Width="*"/>
-                          </Grid.ColumnDefinitions>
-                          <StackPanel Grid.Column="0">
-                            <TextBlock Text="Limite" Style="{StaticResource Value}"/>
-                            <TextBlock Text="tope de fotogramas" Style="{StaticResource Whisper}"/>
-                          </StackPanel>
-                          <TextBlock x:Name="QuickCap" Grid.Column="1" Text="30" Style="{StaticResource Fact}"
-                                     VerticalAlignment="Center"/>
-                        </Grid>
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                          <StackPanel x:Name="QuickCards" Orientation="Horizontal"/>
+                        </ScrollViewer>
                       </StackPanel>
                     </Border>
                   </StackPanel>
@@ -1142,6 +1076,7 @@ $versionLbl  = & $el 'VersionLabel'
 $versionSub  = & $el 'VersionSub'
 $carIndex    = & $el 'CarouselIndex'
 $gameCards   = & $el 'GameCards'
+$quickCards  = & $el 'QuickCards'
 
 $buildTxt = Join-Path $here 'BUILD.txt'
 if (Test-Path -LiteralPath $buildTxt) {
@@ -1168,12 +1103,149 @@ $seriesSBox.Add_Checked({
 })
 Update-Console
 
+# ------------------------------------------------- iconos de las tarjetas ---
+# Trazos simples sobre una rejilla de 24x24. Se dibujan, no son fuentes:
+# asi no hay riesgo de que un glifo salga como un cuadro en otro Windows.
+$script:cardIcons = @{
+    monitor = 'M3,5 H21 V16 H3 Z M9,20 H15 M12,16 V20'
+    output  = 'M3,5 H11 V19 H3 Z M14,12 H21 M18,9 L21,12 L18,15'
+    render  = 'M7,7 H17 V17 H7 Z M10,4 V7 M14,4 V7 M10,17 V20 M14,17 V20 M4,10 H7 M4,14 H7 M17,10 H20 M17,14 H20'
+    light   = 'M12,9 A3,3 0 1 0 12,15 A3,3 0 1 0 12,9 M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.5,5.5 L7,7 M17,17 L18.5,18.5 M18.5,5.5 L17,7 M7,17 L5.5,18.5'
+    gauge   = 'M4,18 A8,8 0 0 1 20,18 M12,18 L16.5,10.5 M12,18 A1,1 0 1 0 12.01,18'
+    limit   = 'M7,11 H17 V20 H7 Z M9.5,11 V8.5 A2.5,2.5 0 0 1 14.5,8.5 V11'
+    cores   = 'M5,5 H19 V19 H5 Z M5,9.6 H19 M5,14.3 H19 M9.6,5 V19 M14.3,5 V19'
+}
+
+$script:cardValue = @{}
+
+function New-CardIcon([string]$kind) {
+    $canvas = New-Object System.Windows.Controls.Canvas
+    $canvas.Width = 24
+    $canvas.Height = 24
+    $path = New-Object System.Windows.Shapes.Path
+    $path.Data = [System.Windows.Media.Geometry]::Parse($script:cardIcons[$kind])
+    $path.Stroke = [Windows.Media.Brushes]::White
+    $path.Fill = [Windows.Media.Brushes]::Transparent
+    $path.StrokeThickness = 1.7
+    $path.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $path.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $path.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    [void]$canvas.Children.Add($path)
+    return $canvas
+}
+
+# Tarjeta de ajuste: icono a la izquierda, titulo y valor a la derecha.
+# onClick distinto de nulo la vuelve pulsable (se recorre con cada pulsacion).
+function New-QuickCard([string]$key, [string]$icon, [string]$title, [string]$hint, $onClick) {
+    $card = New-Object System.Windows.Controls.Border
+    $card.Width = 152
+    $card.Height = 74
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+    $card.CornerRadius = New-Object System.Windows.CornerRadius(9)
+    $card.Background = $win.FindResource('Surface')
+    $card.BorderThickness = New-Object System.Windows.Thickness(1)
+    $card.BorderBrush = if ($onClick) { $win.FindResource('Accent') } else { $win.FindResource('Border') }
+    $card.Padding = New-Object System.Windows.Thickness(9, 9, 9, 9)
+    $card.ClipToBounds = $true
+
+    $grid = New-Object System.Windows.Controls.Grid
+    $grid.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition -Property @{ Width = [System.Windows.GridLength]::new(30) }))
+    $grid.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition -Property @{ Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star) }))
+
+    $chip = New-Object System.Windows.Controls.Border
+    $chip.Width = 30
+    $chip.Height = 30
+    $chip.CornerRadius = New-Object System.Windows.CornerRadius(7)
+    $chip.Background = if ($onClick) { $win.FindResource('Accent') } else { $win.FindResource('BorderStrong') }
+    $chip.VerticalAlignment = 'Top'
+    $chip.Child = New-CardIcon $icon
+    [System.Windows.Controls.Grid]::SetColumn($chip, 0)
+    [void]$grid.Children.Add($chip)
+
+    $text = New-Object System.Windows.Controls.StackPanel
+    $text.Margin = New-Object System.Windows.Thickness(9, 0, 0, 0)
+    $text.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($text, 1)
+
+    $cap = New-Object System.Windows.Controls.TextBlock
+    $cap.Text = $title.ToUpperInvariant()
+    $cap.FontSize = 9.5
+    $cap.FontWeight = [Windows.FontWeights]::Bold
+    $cap.Foreground = $win.FindResource('FgSubtle')
+    [void]$text.Children.Add($cap)
+
+    $val = New-Object System.Windows.Controls.TextBlock
+    $val.Text = '—'
+    $val.FontSize = 13
+    $val.FontWeight = [Windows.FontWeights]::Bold
+    $val.Foreground = $win.FindResource('Fg')
+    $val.Margin = New-Object System.Windows.Thickness(0, 1, 0, 0)
+    $val.TextTrimming = 'CharacterEllipsis'
+    [void]$text.Children.Add($val)
+
+    if ($hint) {
+        $small = New-Object System.Windows.Controls.TextBlock
+        $small.Text = $hint
+        $small.FontSize = 9.5
+        $small.FontWeight = [Windows.FontWeights]::SemiBold
+        $small.Foreground = $win.FindResource('FgSubtle')
+        $small.Margin = New-Object System.Windows.Thickness(0, 1, 0, 0)
+        $small.TextTrimming = 'CharacterEllipsis'
+        [void]$text.Children.Add($small)
+    }
+
+    [void]$grid.Children.Add($text)
+    $card.Child = $grid
+    $script:cardValue[$key] = $val
+
+    if ($onClick) {
+        $card.Cursor = 'Hand'
+        [System.Windows.Automation.AutomationProperties]::SetName($card, $title)
+        $card.Add_MouseEnter({ $this.Background = $win.FindResource('SurfaceHover') }.GetNewClosure())
+        $card.Add_MouseLeave({ $this.Background = $win.FindResource('Surface') }.GetNewClosure())
+        $card.Add_MouseLeftButtonUp({ & $onClick }.GetNewClosure())
+    }
+    return $card
+}
+
+# Recorre una lista con cada pulsacion sobre la tarjeta.
+function Step-List($combo) {
+    if (-not $combo -or $combo.Items.Count -eq 0) { return }
+    $next = $combo.SelectedIndex + 1
+    if ($next -ge $combo.Items.Count -or $next -lt 0) { $next = 0 }
+    $combo.SelectedIndex = $next
+    Update-QuickCards
+    Save-OptionsNow
+}
+
+function Save-OptionsNow {
+    try {
+        $options.frame_rate    = [string]$fpsBox.SelectedItem
+        $options.cores         = if ($coresBox.SelectedIndex -ge 0) { $coreValues[$coresBox.SelectedIndex] } else { 'free' }
+        $options.monitor       = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
+        $options.upscaler_mode = if ($scaleBox.SelectedItem) { [string]$scaleBox.SelectedItem } else { 'auto' }
+        $options.console       = if ($script:seriesS) { 'series-s' } else { 'series-x' }
+        Write-Options $options
+    } catch { }
+}
+
+function Update-QuickCards {
+    if (-not $script:cardValue -or $script:cardValue.Count -eq 0) { return }
+    $monSel = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
+    $monTxt = if ($monSel -eq 'auto' -and $monitor) { "$($monitor.Width) x $($monitor.Height)" } else { $monSel }
+    if ($script:cardValue.ContainsKey('monitor')) { $script:cardValue['monitor'].Text = $monTxt }
+    if ($script:cardValue.ContainsKey('output'))  { $script:cardValue['output'].Text  = $outSize.Text }
+    if ($script:cardValue.ContainsKey('render'))  { $script:cardValue['render'].Text  = "$($render[0]) x $($render[1])" }
+    if ($script:cardValue.ContainsKey('light'))   { $script:cardValue['light'].Text   = 'RTGI' }
+    if ($script:cardValue.ContainsKey('limit'))   { $script:cardValue['limit'].Text   = "$($fpsBox.SelectedItem) fps" }
+    if ($script:cardValue.ContainsKey('cores')) {
+        $c = switch ($coresBox.SelectedIndex) { 0 { 'Todos' } 1 { 'Rapidos' } 2 { 'Consola' } default { 'Todos' } }
+        $script:cardValue['cores'].Text = $c
+    }
+}
+
 # Textos de la pantalla.
 $monitorLine = if ($monitor) { "$($monitor.Width) x $($monitor.Height)  -  $($monitor.Hz) Hz" } else { 'no se pudo leer' }
-(& $el 'QuickMonitor').Text  = $monitorLine
-(& $el 'QuickOutput').Text   = "$($outSize.Text)  ($('{0:N1}' -f ($outSize.W * $outSize.H / 1e6)) MP)"
-(& $el 'QuickRender').Text   = "$($render[0]) x $($render[1])  ($('{0:N1}' -f ($render[0] * $render[1] / 1e6)) MP)"
-(& $el 'QuickCap').Text      = "$($options.frame_rate) fps"
 (& $el 'ScreenMonitor').Text = $monitorLine
 (& $el 'ScreenOutput').Text  = $outSize.Text
 (& $el 'ScreenRender').Text  = "$($render[0])x$($render[1])"
@@ -1202,6 +1274,16 @@ $monitorBox.SelectedItem = if ($options.monitor -and $monitorBox.Items.Contains(
 [void]$scaleBox.Items.Add('auto')
 foreach ($s in $scaleChoices) { [void]$scaleBox.Items.Add($s.Text) }
 $scaleBox.SelectedItem = if ($options.upscaler_mode -and $scaleBox.Items.Contains($options.upscaler_mode)) { $options.upscaler_mode } else { 'auto' }
+
+# Las tarjetas de ajustes: cada una con su icono, en fila horizontal.
+$quickCards.Children.Clear()
+[void]$quickCards.Children.Add((New-QuickCard 'monitor' 'monitor' 'Monitor' 'auto = la del panel' { Step-List $monitorBox }))
+[void]$quickCards.Children.Add((New-QuickCard 'output'  'output'  'Salida'  'lo que presenta' $null))
+[void]$quickCards.Children.Add((New-QuickCard 'render'  'render'  'Render'  'antes del upscaler' $null))
+[void]$quickCards.Children.Add((New-QuickCard 'light'   'light'   'Iluminacion' 'ray traced' $null))
+[void]$quickCards.Children.Add((New-QuickCard 'limit'   'limit'   'Limite'  'pulsa para cambiar' { Step-List $fpsBox }))
+[void]$quickCards.Children.Add((New-QuickCard 'cores'   'cores'   'Procesadores' 'pulsa para cambiar' { Step-List $coresBox }))
+Update-QuickCards
 
 # --------------------------------------------------------------- estado ----
 function Say([string]$text, [string]$kind = 'ok') {
@@ -1270,25 +1352,12 @@ function Update-GameList {
 }
 
 # ------------------------------------------------------------ biblioteca ----
-# Portada sin imagen: degradado derivado del nombre, para que cada juego
-# tenga una tarjeta reconocible y distinta.
-$coverPairs = @(
-    @('#1D4ED8', '#0B1B3A'), @('#2563EB', '#0A1526'), @('#0E7490', '#06181C'),
-    @('#4338CA', '#141033'), @('#1E3A8A', '#08101F'), @('#0F766E', '#04191A')
-)
+# Portada sin imagen: azul entero de la casa, sin degradados.
+$script:coverBlue = '#1D4ED8'
 
 function Get-CoverBrush([string]$name) {
-    $h = 0
-    foreach ($ch in $name.ToCharArray()) { $h = (($h * 31) + [int]$ch) % 100003 }
-    $pair = $coverPairs[$h % $coverPairs.Count]
-    $b = New-Object System.Windows.Media.LinearGradientBrush
-    $b.StartPoint = New-Object System.Windows.Point(0, 0)
-    $b.EndPoint   = New-Object System.Windows.Point(1, 1)
-    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop(
-        [Windows.Media.ColorConverter]::ConvertFromString($pair[0]), 0)))
-    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop(
-        [Windows.Media.ColorConverter]::ConvertFromString($pair[1]), 1)))
-    return $b
+    return [Windows.Media.SolidColorBrush]::new(
+        [Windows.Media.ColorConverter]::ConvertFromString($script:coverBlue))
 }
 
 function Get-Initials([string]$name) {
@@ -1418,8 +1487,8 @@ function New-GameArt($game, [bool]$selected) {
         $letter.FontSize = 38
         $letter.FontWeight = [Windows.FontWeights]::Black
         $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
-            [Windows.Media.ColorConverter]::ConvertFromString('#7FA6E8'))
-        $letter.Opacity = 0.85
+            [Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
+        $letter.Opacity = 1.0
         $letter.HorizontalAlignment = 'Center'
         $letter.VerticalAlignment = 'Center'
         $grid.Children.Add($letter) | Out-Null
