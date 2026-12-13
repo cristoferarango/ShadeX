@@ -4,7 +4,8 @@
 #   barra lateral de 212 px con wordmark y pestanas de 42 px; lienzo con
 #   cabecera de pagina; barra inferior de 72 px con el estado a la izquierda y
 #   los botones a la derecha; barra de datos al pie de la pagina Play.
-# Paleta "ember" de VODKA (bg #0c0b0a, acento #f97316), radios 8/6 px.
+# Paleta azul (marco #070A0F, acento #3B82F6), radios 8/6 px. Todo el texto
+# que ve el usuario va por encima de 4,5:1 de contraste sobre su fondo.
 #
 # Hace tres cosas:
 #   - detecta el monitor y elige salida + escala (nada fijo),
@@ -209,7 +210,7 @@ function Find-Games {
 function Read-Options {
     $o = @{
         frame_rate = '30'; stream_budget = 'default'; card_budget = 'default'
-        cores = 'free'; monitor = 'auto'; upscaler_mode = 'auto'
+        cores = 'free'; monitor = 'auto'; upscaler_mode = 'auto'; console = 'series-x'
     }
     if (Test-Path -LiteralPath $optFile) {
         foreach ($line in Get-Content -LiteralPath $optFile) {
@@ -226,8 +227,9 @@ function Read-Options {
 }
 
 function Write-Options($o) {
+    $console = if ($o.console -eq 'series-s') { 'Series S - 10 GB' } else { 'Series X - 12 GB' }
     $text = @"
-; ShadeX Series X - 12 GB real. Cap 30.
+; ShadeX $console. Cap 30.
 ; Escrito por el lanzador visual (tambien se puede editar a mano).
 
 frame_rate = $($o.frame_rate)
@@ -246,6 +248,9 @@ monitor = $($o.monitor)
 ; Escala del upscaler: auto busca un render de clase 1440p sin pasarse.
 ; A mano: ultra quality, quality, balanced, performance, ultra performance.
 upscaler_mode = $($o.upscaler_mode)
+
+; Consola emulada: series-x (12 GB) o series-s (10 GB, menos GPU).
+console = $($o.console)
 "@
     Set-Content -LiteralPath $optFile -Value $text -Encoding utf8
 }
@@ -284,22 +289,22 @@ function Format-Bytes($mb) {
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="SHADEX" Height="720" Width="1180"
+        Title="SHADEX" Height="880" Width="1240"
         WindowStartupLocation="CenterScreen" WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="CanResizeWithGrip" MinWidth="960" MinHeight="620"
         FontFamily="Segoe UI" UseLayoutRounding="True">
   <Window.Resources>
-    <SolidColorBrush x:Key="Bg" Color="#0C0B0A"/>
-    <SolidColorBrush x:Key="Elevated" Color="#141210"/>
-    <SolidColorBrush x:Key="Surface" Color="#1C1917"/>
-    <SolidColorBrush x:Key="SurfaceHover" Color="#26221F"/>
-    <SolidColorBrush x:Key="Border" Color="#2A2522"/>
-    <SolidColorBrush x:Key="BorderStrong" Color="#433B35"/>
-    <SolidColorBrush x:Key="Fg" Color="#F5F2EE"/>
-    <SolidColorBrush x:Key="FgMuted" Color="#A89F96"/>
-    <SolidColorBrush x:Key="FgSubtle" Color="#736A62"/>
-    <SolidColorBrush x:Key="Accent" Color="#F97316"/>
-    <SolidColorBrush x:Key="AccentFg" Color="#140900"/>
+    <SolidColorBrush x:Key="Bg" Color="#070A0F"/>
+    <SolidColorBrush x:Key="Elevated" Color="#0E131B"/>
+    <SolidColorBrush x:Key="Surface" Color="#161D28"/>
+    <SolidColorBrush x:Key="SurfaceHover" Color="#202935"/>
+    <SolidColorBrush x:Key="Border" Color="#253040"/>
+    <SolidColorBrush x:Key="BorderStrong" Color="#3A4A61"/>
+    <SolidColorBrush x:Key="Fg" Color="#EDF3FB"/>
+    <SolidColorBrush x:Key="FgMuted" Color="#A9BBD2"/>
+    <SolidColorBrush x:Key="FgSubtle" Color="#8FA3BC"/>
+    <SolidColorBrush x:Key="Accent" Color="#3B82F6"/>
+    <SolidColorBrush x:Key="AccentFg" Color="#04101F"/>
     <SolidColorBrush x:Key="Ok" Color="#4ADE80"/>
     <SolidColorBrush x:Key="Warn" Color="#FBBF24"/>
     <SolidColorBrush x:Key="Danger" Color="#F87171"/>
@@ -338,6 +343,35 @@ function Format-Bytes($mb) {
       <Setter Property="FontStyle" Value="Italic"/>
       <Setter Property="Foreground" Value="{StaticResource Fg}"/>
       <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
+    </Style>
+
+    <!-- selector de consola (Series X / Series S): dos pastillas, la activa en azul -->
+    <Style x:Key="Segment" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{StaticResource FgMuted}"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="13,5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="sb" Background="Transparent" CornerRadius="5" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                TextElement.Foreground="{TemplateBinding Foreground}"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="sb" Property="Background" Value="{StaticResource SurfaceHover}"/>
+                <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="sb" Property="Background" Value="{StaticResource Accent}"/>
+                <Setter Property="Foreground" Value="{StaticResource AccentFg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 
     <!-- pestana de la barra lateral: 42 px, icono + texto -->
@@ -436,10 +470,10 @@ function Format-Bytes($mb) {
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="b" Property="Background" Value="#FF8A2B"/>
+                <Setter TargetName="b" Property="Background" Value="#5B9BFF"/>
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="b" Property="Background" Value="#E5650C"/>
+                <Setter TargetName="b" Property="Background" Value="#3A7DEB"/>
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter TargetName="b" Property="Opacity" Value="0.4"/>
@@ -474,24 +508,106 @@ function Format-Bytes($mb) {
       </Setter>
     </Style>
 
+    <!-- Desplegable con plantilla propia: la de WPF es clara y el texto sale
+         negro sobre el fondo oscuro (no se lee). -->
+    <Style x:Key="ComboArrow" TargetType="Path">
+      <Setter Property="Data" Value="M 0 0 L 9 0 L 4.5 5 Z"/>
+      <Setter Property="Fill" Value="{StaticResource FgMuted}"/>
+      <Setter Property="HorizontalAlignment" Value="Right"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Margin" Value="0,0,11,0"/>
+      <Setter Property="IsHitTestVisible" Value="False"/>
+    </Style>
     <Style TargetType="ComboBox">
       <Setter Property="Background" Value="{StaticResource Surface}"/>
       <Setter Property="Foreground" Value="{StaticResource Fg}"/>
       <Setter Property="BorderBrush" Value="{StaticResource Border}"/>
-      <Setter Property="Padding" Value="10,6"/>
       <Setter Property="FontSize" Value="13"/>
       <Setter Property="Height" Value="34"/>
+      <Setter Property="SnapsToDevicePixels" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton x:Name="toggle" Focusable="False" ClickMode="Press"
+                            Background="{TemplateBinding Background}"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="tb" Background="{TemplateBinding Background}" CornerRadius="6"
+                            BorderBrush="{StaticResource Border}" BorderThickness="1">
+                      <Path Style="{StaticResource ComboArrow}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="tb" Property="Background" Value="{StaticResource SurfaceHover}"/>
+                        <Setter TargetName="tb" Property="BorderBrush" Value="{StaticResource BorderStrong}"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <TextBlock x:Name="chosen" Margin="12,0,30,0" VerticalAlignment="Center"
+                         IsHitTestVisible="False" TextTrimming="CharacterEllipsis"
+                         Foreground="{TemplateBinding Foreground}"
+                         Text="{Binding SelectionBoxItem, RelativeSource={RelativeSource TemplatedParent}}"/>
+              <Popup x:Name="PART_Popup" AllowsTransparency="True" Focusable="False" Placement="Bottom"
+                     IsOpen="{TemplateBinding IsDropDownOpen}">
+                <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource BorderStrong}"
+                        BorderThickness="1" CornerRadius="6" Margin="0,4,0,0" Padding="4"
+                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
+                        MaxHeight="280">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="ib" Background="{TemplateBinding Background}" CornerRadius="4"
+                    Padding="{TemplateBinding Padding}">
+              <TextBlock Text="{Binding}" Foreground="{StaticResource Fg}" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="ib" Property="Background" Value="{StaticResource SurfaceHover}"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="ib" Property="Background" Value="{StaticResource BorderStrong}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 
     <Style TargetType="ListBox">
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
       <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
     </Style>
     <Style TargetType="ListBoxItem">
       <Setter Property="Padding" Value="14,12"/>
       <Setter Property="Margin" Value="0,0,0,6"/>
       <Setter Property="Background" Value="{StaticResource Elevated}"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
       <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
       <Setter Property="Template">
         <Setter.Value>
@@ -532,7 +648,7 @@ function Format-Bytes($mb) {
 
       <!-- barra de titulo: solo arrastre y botones de ventana -->
       <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent">
-        <TextBlock Text="SHADEX LAUNCHER" Foreground="{StaticResource FgSubtle}" FontSize="10" FontWeight="Bold"
+        <TextBlock Text="SHADEX" Foreground="{StaticResource FgMuted}" FontSize="11" FontWeight="Bold"
                    VerticalAlignment="Center" Margin="16,0,0,0"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
           <Button x:Name="MinButton" Content="&#x2013;" Style="{StaticResource WinButton}"/>
@@ -556,10 +672,8 @@ function Format-Bytes($mb) {
 
           <StackPanel Grid.Row="0" Margin="10,4,10,26">
             <TextBlock x:Name="Wordmark" Text="SHADEX" Style="{StaticResource Wordmark}"/>
-            <Border Background="{StaticResource Surface}" CornerRadius="4" Padding="7,2" HorizontalAlignment="Left" Margin="1,7,0,0">
-              <TextBlock x:Name="WordmarkBy" Text="by LarpCity" Foreground="{StaticResource FgMuted}"
-                         FontSize="10.5" FontWeight="Bold"/>
-            </Border>
+            <TextBlock x:Name="WordmarkBy" Text="Series X | S" Foreground="{StaticResource FgMuted}"
+                       FontSize="12" FontWeight="SemiBold" Margin="2,7,0,0"/>
           </StackPanel>
 
           <StackPanel Grid.Row="1">
@@ -669,13 +783,27 @@ function Format-Bytes($mb) {
 
                 <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                   <StackPanel>
-                    <Border Style="{StaticResource Card}">
+                    <!-- biblioteca: tarjetas de portada, se pulsa una y se juega -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                       <StackPanel>
                         <Grid Margin="0,0,0,14">
-                          <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold"/>
+                          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="Elige el juego" FontSize="15" FontWeight="Bold"/>
+                            <TextBlock x:Name="CarouselIndex" Text="" Style="{StaticResource Whisper}"
+                                       VerticalAlignment="Center" Margin="10,0,0,0"/>
+                          </StackPanel>
                           <Button x:Name="AllSettingsButton" Content="Todos los ajustes" Style="{StaticResource Ghost}"
-                                  HorizontalAlignment="Right" Height="26" FontSize="12.5" Foreground="#F97316"/>
+                                  HorizontalAlignment="Right" Height="26" FontSize="12.5" Foreground="#7FB2FF"/>
                         </Grid>
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                          <StackPanel x:Name="GameCards" Orientation="Horizontal"/>
+                        </ScrollViewer>
+                      </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                      <StackPanel>
+                        <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold" Margin="0,0,0,14"/>
 
                         <Grid Margin="0,0,0,10">
                           <Grid.ColumnDefinitions>
@@ -731,8 +859,8 @@ function Format-Bytes($mb) {
                             <TextBlock Text="Iluminacion" Style="{StaticResource Value}"/>
                             <TextBlock Text="Ray Traced Global Illumination" Style="{StaticResource Whisper}"/>
                           </StackPanel>
-                          <TextBlock Grid.Column="1" Text="high (se mantiene; ultra hacia artefactos)"
-                                     Style="{StaticResource Fact}" VerticalAlignment="Center"/>
+                          <TextBlock Grid.Column="1" Text="Alta"
+                                     Style="{StaticResource Fact}" VerticalAlignment="Center" TextWrapping="Wrap"/>
                         </Grid>
 
                         <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
@@ -780,15 +908,16 @@ function Format-Bytes($mb) {
                     <ListBox.ItemTemplate>
                       <DataTemplate>
                         <StackPanel>
-                          <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="Bold"/>
-                          <TextBlock Text="{Binding Path}" FontSize="11.5" Foreground="#A89F96"
+                          <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="Bold"
+                                     Foreground="{StaticResource Fg}"/>
+                          <TextBlock Text="{Binding Path}" FontSize="11.5" Foreground="{StaticResource FgMuted}"
                                      TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
                         </StackPanel>
                       </DataTemplate>
                     </ListBox.ItemTemplate>
                   </ListBox>
                   <TextBlock x:Name="NoGames" Text="Ninguno detectado todavia. Anade la carpeta del juego."
-                             TextWrapping="Wrap" Foreground="#736A62" FontSize="13" Visibility="Collapsed"/>
+                             TextWrapping="Wrap" Foreground="{StaticResource FgSubtle}" FontSize="13" Visibility="Collapsed"/>
                 </Grid>
                 <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,14,0,0">
                   <Button x:Name="AddFolderButton" Content="Anadir carpeta" Style="{StaticResource Outlined}"/>
@@ -803,12 +932,12 @@ function Format-Bytes($mb) {
                     <StackPanel>
                       <Grid>
                         <TextBlock Text="Monitor" FontSize="15" FontWeight="Bold"/>
-                        <Border Background="#2A1A0E" CornerRadius="4" Padding="7,2" HorizontalAlignment="Right">
-                          <TextBlock Text="AUTO" Foreground="#F97316" FontSize="10" FontWeight="Bold"/>
+                        <Border Background="#12233D" CornerRadius="4" Padding="7,2" HorizontalAlignment="Right">
+                          <TextBlock Text="AUTO" Foreground="#7FB2FF" FontSize="10" FontWeight="Bold"/>
                         </Border>
                       </Grid>
                       <TextBlock x:Name="ScreenMonitor" Text="&#x2014;" FontSize="22" FontWeight="Bold" Margin="0,8,0,0"/>
-                      <TextBlock Text="Se lee del driver al abrir el lanzador. No hay tamano fijo: la salida y la escala salen de aqui."
+                      <TextBlock Text="Se lee del monitor al abrir. La salida y la escala se calculan a partir de esto."
                                  Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
                     </StackPanel>
                   </Border>
@@ -842,7 +971,7 @@ function Format-Bytes($mb) {
                   <Border Style="{StaticResource Card}">
                     <StackPanel>
                       <TextBlock Text="A mano" FontSize="15" FontWeight="Bold"/>
-                      <TextBlock Text="auto es lo recomendado. Un valor fijo solo se usa si lo eliges aqui."
+                      <TextBlock Text="Auto es lo recomendado. Elige un valor solo si quieres forzarlo."
                                  Style="{StaticResource Muted}" Margin="0,4,0,12"/>
                       <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
@@ -887,7 +1016,7 @@ function Format-Bytes($mb) {
                         <TextBlock Grid.Column="0" Text="Procesadores" Style="{StaticResource Value}" VerticalAlignment="Center"/>
                         <ComboBox x:Name="CoresBox" Grid.Column="1" HorizontalAlignment="Left" MinWidth="200"/>
                       </Grid>
-                      <TextBlock Text="free = todos los procesadores para el titulo; fast = los mejores nucleos; title = las mascaras de la consola."
+                      <TextBlock Text="Marca cuantos fotogramas por segundo como maximo. Auto deja que el juego decida."
                                  Style="{StaticResource Whisper}" TextWrapping="Wrap" Margin="0,10,0,0"/>
                     </StackPanel>
                   </Border>
@@ -895,7 +1024,7 @@ function Format-Bytes($mb) {
                   <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                     <StackPanel>
                       <TextBlock Text="Arranque" FontSize="15" FontWeight="Bold"/>
-                      <CheckBox x:Name="IntroBox" Content="Mostrar los videos de intro" Foreground="#F5F2EE"
+                      <CheckBox x:Name="IntroBox" Content="Mostrar los videos de intro" Foreground="{StaticResource Fg}"
                                 FontSize="13" Margin="0,12,0,0"/>
                     </StackPanel>
                   </Border>
@@ -918,14 +1047,14 @@ function Format-Bytes($mb) {
                   <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
                 <Grid Grid.Row="0" Margin="0,0,0,10">
-                  <TextBlock Text="Ultimas lineas de logs\play.log" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
+                  <TextBlock Text="Lo que va escribiendo el juego mientras corre" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
                   <Button x:Name="RefreshLogButton" Content="Actualizar" Style="{StaticResource Outlined}"
                           HorizontalAlignment="Right"/>
                 </Grid>
-                <Border Grid.Row="1" Background="#0A0908" CornerRadius="8" BorderBrush="{StaticResource Border}"
+                <Border Grid.Row="1" Background="#070A0F" CornerRadius="8" BorderBrush="{StaticResource Border}"
                         BorderThickness="1" Padding="4">
                   <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
-                           Foreground="#A89F96" FontFamily="Consolas" FontSize="11.5"
+                           Foreground="{StaticResource FgMuted}" FontFamily="Consolas" FontSize="11.5"
                            VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                            TextWrapping="NoWrap" AcceptsReturn="True"/>
                 </Border>
@@ -944,6 +1073,15 @@ function Format-Bytes($mb) {
                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Border Background="{StaticResource Surface}" CornerRadius="8" BorderBrush="{StaticResource Border}"
+                    BorderThickness="1" Padding="3" VerticalAlignment="Center" Margin="0,0,12,0">
+              <StackPanel Orientation="Horizontal">
+                <RadioButton x:Name="SeriesXBox" Content="Series X" Style="{StaticResource Segment}"
+                             GroupName="Consola"/>
+                <RadioButton x:Name="SeriesSBox" Content="Series S" Style="{StaticResource Segment}"
+                             GroupName="Consola" Margin="3,0,0,0"/>
+              </StackPanel>
+            </Border>
             <Button x:Name="ConsoleButton" Content="Ver registro" Style="{StaticResource Ghost}"/>
             <Button x:Name="PlayButton" Content="Jugar" Style="{StaticResource Play}" Margin="8,0,0,0"/>
           </StackPanel>
@@ -956,6 +1094,18 @@ function Format-Bytes($mb) {
 
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $win = [Windows.Markup.XamlReader]::Load($reader)
+
+# Si el area util del monitor es corta, la ventana se encoge: nunca debe
+# quedarse contenido por debajo del borde (los desplegables quedaban fuera).
+try {
+    $area = [System.Windows.SystemParameters]::WorkArea
+    if ($area.Height -gt 0) {
+        $win.MaxHeight = [math]::Max(620, $area.Height - 24)
+        $win.MaxWidth  = [math]::Max(960, $area.Width - 24)
+        if ($win.Height -gt $win.MaxHeight) { $win.Height = $win.MaxHeight }
+        if ($win.Width  -gt $win.MaxWidth)  { $win.Width  = $win.MaxWidth }
+    }
+} catch { }
 
 $el = { param($n) $win.FindName($n) }
 
@@ -974,6 +1124,8 @@ $pageMeta    = & $el 'PageMeta'
 $statusText  = & $el 'StatusText'
 $statusDot   = & $el 'StatusDot'
 $playButton  = & $el 'PlayButton'
+$seriesXBox  = & $el 'SeriesXBox'
+$seriesSBox  = & $el 'SeriesSBox'
 $gamesList   = & $el 'GamesList'
 $noGames     = & $el 'NoGames'
 $gamesBadge  = & $el 'GamesBadge'
@@ -988,13 +1140,33 @@ $wordmark    = & $el 'Wordmark'
 $wordmarkBy  = & $el 'WordmarkBy'
 $versionLbl  = & $el 'VersionLabel'
 $versionSub  = & $el 'VersionSub'
+$carIndex    = & $el 'CarouselIndex'
+$gameCards   = & $el 'GameCards'
 
 $buildTxt = Join-Path $here 'BUILD.txt'
 if (Test-Path -LiteralPath $buildTxt) {
     $v = (Get-Content -LiteralPath $buildTxt -TotalCount 1).Trim()
     $versionLbl.Text = ($v -split '\s+-\s+')[0]
 }
-$versionSub.Text = if ($monitor) { "Serie X - $($monitor.Width)x$($monitor.Height)" } else { 'Serie X PC' }
+$script:seriesS = ($options.console -eq 'series-s')
+$seriesSBox.IsChecked = $script:seriesS
+$seriesXBox.IsChecked = -not $script:seriesS
+
+function Update-Console {
+    $name = if ($script:seriesS) { 'Series S' } else { 'Series X' }
+    $versionSub.Text = if ($monitor) { "$name - $($monitor.Width)x$($monitor.Height)" } else { "$name PC" }
+    (& $el 'FactScreen').Text = if ($monitor) { "$($monitor.Width)x$($monitor.Height) - $name" } else { $name }
+}
+
+$seriesXBox.Add_Checked({
+    $script:seriesS = $false
+    Update-Console
+})
+$seriesSBox.Add_Checked({
+    $script:seriesS = $true
+    Update-Console
+})
+Update-Console
 
 # Textos de la pantalla.
 $monitorLine = if ($monitor) { "$($monitor.Width) x $($monitor.Height)  -  $($monitor.Hz) Hz" } else { 'no se pudo leer' }
@@ -1007,20 +1179,21 @@ $monitorLine = if ($monitor) { "$($monitor.Width) x $($monitor.Height)  -  $($mo
 (& $el 'ScreenRender').Text  = "$($render[0])x$($render[1])"
 (& $el 'ScreenScale').Text   = $outScale.Text
 (& $el 'ScreenWhy').Text = (
-    "El panel muestra $('{0:N1}' -f ($outSize.W * $outSize.H / 1e6)) MP. Con salida 4K sobre un panel menor, " +
-    "el juego reescalaba a 8,3 MP y Windows lo volvia a bajar: 12,0 MP por cuadro y 42,3 ms de mediana " +
-    "(23,6 fps), con la GPU sin descansar ni 2 ms. Asi son 7,9 MP y los pixeles llegan 1:1, sin doble escalado."
+    "Se renderiza en $($render[0])x$($render[1]) y se reescala a $($outSize.Text). " +
+    "Asi el juego trabaja en $('{0:N1}' -f ($render[0] * $render[1] / 1e6)) MP " +
+    "y la imagen llega al panel sin doble escalado."
 )
 (& $el 'FactGpu').Text    = if ($gpuName) { $gpuName } else { 'GPU' }
 (& $el 'FactGame').Text   = if ($script:chosen) { (Get-GameName $script:chosen) } else { 'Sin juego' }
-(& $el 'FactScreen').Text = if ($monitor) { "$($monitor.Width)x$($monitor.Height) - $($outScale.Text)" } else { 'Pantalla' }
 (& $el 'OptionsPath').Text = $optFile
 
 # Listas de los desplegables.
 foreach ($v in @('30', '40', '60')) { [void]$fpsBox.Items.Add($v) }
 $fpsBox.SelectedItem = if ($options.frame_rate -in @('30', '40', '60')) { $options.frame_rate } else { '30' }
-foreach ($v in @('free', 'fast', 'title')) { [void]$coresBox.Items.Add($v) }
-$coresBox.SelectedItem = if ($options.cores -in @('free', 'fast', 'title')) { $options.cores } else { 'free' }
+foreach ($v in @('Todos los nucleos', 'Solo los nucleos rapidos', 'Como la consola')) { [void]$coresBox.Items.Add($v) }
+$coreValues = @('free', 'fast', 'title')
+$coreIndex = [array]::IndexOf($coreValues, [string]$options.cores)
+$coresBox.SelectedIndex = if ($coreIndex -ge 0) { $coreIndex } else { 0 }
 
 [void]$monitorBox.Items.Add('auto')
 foreach ($s in $engineSizes) { [void]$monitorBox.Items.Add($s.Text) }
@@ -1044,7 +1217,7 @@ function Say([string]$text, [string]$kind = 'ok') {
 $panes = @{
     Play     = @{ Pane = $panePlay;    Nav = $navPlay;     Title = 'Jugar';    Meta = '' }
     Games    = @{ Pane = $paneGames;   Nav = $navGames;    Title = 'Juegos';   Meta = 'Detectados en este PC' }
-    Screen   = @{ Pane = $paneScreen;  Nav = $navScreen;   Title = 'Pantalla'; Meta = 'El monitor manda: salida y escala salen de aqui' }
+    Screen   = @{ Pane = $paneScreen;  Nav = $navScreen;   Title = 'Pantalla'; Meta = 'Salida y escala salen del monitor' }
     Settings = @{ Pane = $paneSetting; Nav = $navSettings; Title = 'Ajustes';  Meta = 'Se guardan en options.ini al jugar' }
     Console  = @{ Pane = $paneConsole; Nav = $navConsole;  Title = 'Registro'; Meta = 'Lo que escribe el juego mientras corre' }
 }
@@ -1068,20 +1241,162 @@ function Update-GameList {
     if ($n -eq 0) {
         $noGames.Visibility = 'Visible'
         $playButton.IsEnabled = $false
+        Update-Carousel
         return
     }
     $noGames.Visibility = 'Collapsed'
     $playButton.IsEnabled = $true
-    $idx = 0
+    $idx = -1
+    $persist = $false
     if ($script:chosen) {
         for ($i = 0; $i -lt @($script:games).Count; $i++) {
             if ($script:games[$i].Path -eq $script:chosen) { $idx = $i; break }
         }
-    } else {
+    }
+    if ($idx -lt 0) {
+        # Nadie eligio todavia (o la ruta guardada ya no sirve): toma el primero
+        # detectado y deja la ruta configurada sin preguntar.
         $script:chosen = $script:games[0].Path
+        $idx = 0
+        $persist = $true
     }
     $gamesList.SelectedIndex = $idx
+    if ($persist) {
+        try { Set-Content -LiteralPath $gameFile -Value $script:chosen -Encoding utf8 } catch { }
+        Write-Games
+    }
     (& $el 'FactGame').Text = (Get-GameName $script:chosen)
+    Update-Carousel
+}
+
+# ------------------------------------------------------------ biblioteca ----
+# Portada sin imagen: degradado derivado del nombre, para que cada juego
+# tenga una tarjeta reconocible y distinta.
+$coverPairs = @(
+    @('#1D4ED8', '#0B1B3A'), @('#2563EB', '#0A1526'), @('#0E7490', '#06181C'),
+    @('#4338CA', '#141033'), @('#1E3A8A', '#08101F'), @('#0F766E', '#04191A')
+)
+
+function Get-CoverBrush([string]$name) {
+    $h = 0
+    foreach ($ch in $name.ToCharArray()) { $h = (($h * 31) + [int]$ch) % 100003 }
+    $pair = $coverPairs[$h % $coverPairs.Count]
+    $b = New-Object System.Windows.Media.LinearGradientBrush
+    $b.StartPoint = New-Object System.Windows.Point(0, 0)
+    $b.EndPoint   = New-Object System.Windows.Point(1, 1)
+    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop(
+        [Windows.Media.ColorConverter]::ConvertFromString($pair[0]), 0)))
+    $b.GradientStops.Add((New-Object System.Windows.Media.GradientStop(
+        [Windows.Media.ColorConverter]::ConvertFromString($pair[1]), 1)))
+    return $b
+}
+
+function Get-Initials([string]$name) {
+    $words = @($name -split '\s+' | Where-Object { $_ })
+    if ($words.Count -eq 0) { return '?' }
+    if ($words.Count -eq 1) { return $words[0].Substring(0, [math]::Min(2, $words[0].Length)).ToUpperInvariant() }
+    return (($words[0][0].ToString() + $words[1][0].ToString()).ToUpperInvariant())
+}
+
+function New-GameCard($game, [bool]$selected) {
+    $card = New-Object System.Windows.Controls.Button
+    $card.Width = 178
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, 12, 4)
+    $card.Cursor = 'Hand'
+    $card.Background = [Windows.Media.Brushes]::Transparent
+    $card.BorderThickness = New-Object System.Windows.Thickness(0)
+    $card.Padding = New-Object System.Windows.Thickness(0)
+    [System.Windows.Automation.AutomationProperties]::SetName($card, $game.Name)
+
+    $shell = New-Object System.Windows.Controls.Border
+    $shell.CornerRadius = New-Object System.Windows.CornerRadius(9)
+    $shell.Background = $win.FindResource('Surface')
+    $shell.BorderBrush = if ($selected) { $win.FindResource('Accent') } else { $win.FindResource('Border') }
+    $shell.BorderThickness = New-Object System.Windows.Thickness($(if ($selected) { 2 } else { 1 }))
+    $shell.Padding = New-Object System.Windows.Thickness(6)
+    $card.Content = $shell
+
+    $inner = New-Object System.Windows.Controls.StackPanel
+
+    # portada
+    $art = New-Object System.Windows.Controls.Border
+    $art.Height = 108
+    $art.CornerRadius = New-Object System.Windows.CornerRadius(6)
+    $art.Background = Get-CoverBrush $game.Name
+    $art.ClipToBounds = $true
+
+    $letter = New-Object System.Windows.Controls.TextBlock
+    $letter.Text = Get-Initials $game.Name
+    $letter.FontSize = 38
+    $letter.FontWeight = [Windows.FontWeights]::Black
+    $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
+        [Windows.Media.ColorConverter]::ConvertFromString('#7FA6E8'))
+    $letter.Opacity = 0.85
+    $letter.HorizontalAlignment = 'Center'
+    $letter.VerticalAlignment = 'Center'
+    $art.Child = $letter
+    [void]$inner.Children.Add($art)
+
+    # nombre
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = $game.Name
+    $title.FontSize = 13
+    $title.FontWeight = [Windows.FontWeights]::SemiBold
+    $title.Foreground = $win.FindResource('Fg')
+    $title.TextWrapping = 'Wrap'
+    $title.TextTrimming = 'CharacterEllipsis'
+    $title.MaxHeight = 34
+    $title.Margin = New-Object System.Windows.Thickness(2, 9, 2, 0)
+    [void]$inner.Children.Add($title)
+
+    # pie: consola o etiqueta de elegido
+    $foot = New-Object System.Windows.Controls.TextBlock
+    $foot.Text = if ($selected) { 'ELEGIDO' } else { 'Pulsa para elegir' }
+    $foot.FontSize = 10.5
+    $foot.FontWeight = if ($selected) { [Windows.FontWeights]::Bold } else { [Windows.FontWeights]::Normal }
+    $foot.Foreground = if ($selected) { $win.FindResource('Accent') } else { $win.FindResource('FgSubtle') }
+    $foot.Margin = New-Object System.Windows.Thickness(2, 6, 2, 2)
+    [void]$inner.Children.Add($foot)
+
+    $shell.Child = $inner
+
+    $target = $game.Path
+    $card.Add_Click({ Set-Chosen $target }.GetNewClosure())
+    return $card
+}
+
+function Set-Chosen([string]$path, [switch]$Quiet) {
+    if (-not $path) { return }
+    $script:chosen = $path
+    try { Set-Content -LiteralPath $gameFile -Value $path -Encoding utf8 } catch { }
+    Update-GameList
+    if (-not $Quiet) { Say "Elegido: $(Get-GameName $path)" }
+}
+
+function Update-Carousel {
+    $list = @($script:games)
+    $gameCards.Children.Clear()
+
+    if ($list.Count -eq 0) {
+        $carIndex.Text = ''
+        $empty = New-Object System.Windows.Controls.TextBlock
+        $empty.Text = 'No se encontro ningun juego todavia. Anade la carpeta en Juegos.'
+        $empty.Foreground = $win.FindResource('FgSubtle')
+        $empty.FontSize = 13
+        $empty.Margin = New-Object System.Windows.Thickness(2, 10, 0, 10)
+        [void]$gameCards.Children.Add($empty)
+        return
+    }
+
+    $at = 0
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($list[$i].Path -eq $script:chosen) { $at = $i; break }
+    }
+    $carIndex.Text = if ($list.Count -eq 1) { '1 juego' } else { "$($at + 1) de $($list.Count)" }
+
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        [void]$gameCards.Children.Add((New-GameCard $list[$i] ($i -eq $at)))
+    }
 }
 
 function Update-Live {
@@ -1198,17 +1513,19 @@ $playButton.Add_Click({
         return
     }
     $options.frame_rate    = [string]$fpsBox.SelectedItem
-    $options.cores         = [string]$coresBox.SelectedItem
+    $options.cores         = if ($coresBox.SelectedIndex -ge 0) { $coreValues[$coresBox.SelectedIndex] } else { 'free' }
     $options.monitor       = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
     $options.upscaler_mode = if ($scaleBox.SelectedItem) { [string]$scaleBox.SelectedItem } else { 'auto' }
+    $options.console       = if ($script:seriesS) { 'series-s' } else { 'series-x' }
     Write-Options $options
     Set-Content -LiteralPath $gameFile -Value $script:chosen -Encoding utf8
     Write-Games
 
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $bin 'launch.ps1') + '"'))
     if ($introBox.IsChecked) { $argList += '-Intro' }
+    if ($script:seriesS) { $argList += '-SeriesS' }
 
-    Say 'Arrancando el juego...' 'warn'
+    Say ('Arrancando en Series {0}...' -f $(if ($script:seriesS) { 'S' } else { 'X' })) 'warn'
     $playButton.IsEnabled = $false
     $win.Dispatcher.Invoke([action] { }, [System.Windows.Threading.DispatcherPriority]::Render)
     try {
@@ -1224,10 +1541,15 @@ $playButton.Add_Click({
 $win.Add_Loaded({
     Update-GameList
     Show-Pane 'Play'
+    # El grupo de radios se recoloca al cargar: se fija aqui, al final.
+    $seriesSBox.IsChecked = $script:seriesS
+    $seriesXBox.IsChecked = -not $script:seriesS
+    Update-Console
     if (@($script:games).Count -eq 0) {
         Say 'No se encontro ningun juego. Anade su carpeta en Juegos.' 'warn'
     } else {
-        Say "Listo: $(@($script:games).Count) juego(s), $($outSize.Text) en el panel."
+        $n = @($script:games).Count
+        Say ("Listo: {0} {1}, {2} en el panel." -f $n, $(if ($n -eq 1) { 'juego' } else { 'juegos' }), $outSize.Text)
     }
 })
 
