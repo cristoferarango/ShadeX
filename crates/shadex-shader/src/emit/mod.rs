@@ -112,6 +112,7 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+pub mod place;
 mod rect;
 mod sampler;
 mod shader;

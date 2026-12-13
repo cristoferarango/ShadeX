@@ -86,6 +86,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod place;
 pub mod hdr;
 pub mod hwinfo;
 mod hitch;
