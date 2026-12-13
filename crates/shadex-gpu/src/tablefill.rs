@@ -326,6 +326,9 @@ pub(crate) enum N {
     Bytes,
     ByteViews,
     ByteViewsEvery,
+    /// Views made raw of the same bytes at the places a stage's program
+    /// stores through as dwords (`crate::rawviews`).
+    RawViews,
     /// Binds that found their table's list standing with nothing owed by
     /// the entries their stage reads, and of them those with no entry of
     /// the list owed (no entry read).
@@ -446,7 +449,8 @@ fn text(v: &[f64; COUNTS]) -> String {
     format!(
         "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
          them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
-         takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
+         takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so; {:.1} views \
+         made raw of the same bytes at the places a program stores through as dwords); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
          list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
          may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
@@ -461,6 +465,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Bytes),
         at(N::ByteViews),
         at(N::ByteViewsEvery),
+        at(N::RawViews),
         at(N::Found),
         at(N::Skipped),
         at(N::Worked),

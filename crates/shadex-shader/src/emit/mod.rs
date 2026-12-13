@@ -281,6 +281,18 @@ pub struct HostShader {
     pub half_views: Vec<(u8, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
+    /// Table descriptors (root parameter, dword in the table), in order,
+    /// whose typed stores the program makes through a raw buffer view of the
+    /// same bytes: every access through the place is a store of whole dword
+    /// channels, so the host may show the title's view there as a raw view of
+    /// it (`crate::rawviews`), and the store writes exactly the bytes of its
+    /// own channels, under the console's byte enables, with no read of the
+    /// element (a typed UAV store must write all four channels, DXIL refusing
+    /// any other mask: a store of fewer channels would read the element and
+    /// put back the channels another wave may have written meanwhile).
+    pub dword_views: Vec<(u8, u32)>,
+    /// The stores lowered so, for the log.
+    pub dword_accesses: u32,
     /// A console wave64 compute program run as two host waves of 32 that meet at a group
     /// barrier around its LDS accesses (`lower::Lower::split_lds`): the meetings made, and
     /// those left out where no LDS write can lie since the halves last met
@@ -407,6 +419,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
+        dword_views: Vec::new(),
+        dword_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
@@ -1097,6 +1111,8 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
+        dword_views: l.dword_views,
+        dword_accesses: l.dword_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,

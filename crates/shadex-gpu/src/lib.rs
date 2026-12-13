@@ -87,6 +87,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod place;
+mod rawviews;
 pub mod hdr;
 pub mod hwinfo;
 mod hitch;

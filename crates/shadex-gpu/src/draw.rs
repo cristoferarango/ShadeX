@@ -5837,7 +5837,18 @@ impl State {
                 .filter(|_| built.words.len() <= VIEWED_PLACES_MAX)
                 .collect();
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            // The entries the stage stores through a raw view of the same
+            // bytes (`crate::rawviews`): the title's typed view there is one
+            // whose channels are whole dwords, and every access the program
+            // makes through the place is such a store, so the raw view is
+            // shown at the place and its word says it
+            // (`shadex_shader::emit::place::RAW_VIEW`).
+            let raw: Vec<(u32, ResourceType, View)> = if table_plan.raw.is_empty() {
+                Vec::new()
+            } else {
+                raw_places(heap, &self.live, table, &table_plan.raw, &built.entries, &built.at)
+            };
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && raw.is_empty() && reach as usize <= len {
                 // (The list lies in the chunk as records, two words a place.)
                 starts.push(Placed { slot, source: Source::Table(at), len: len * RECORD, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5904,6 +5915,22 @@ impl State {
                         *w = word;
                         if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
                             *m = meta;
+                        }
+                    }
+                }
+                if !raw.is_empty() {
+                    crate::tablefill::add(crate::tablefill::N::RawViews, raw.len() as u64);
+                    for (k, kind, view) in raw {
+                        let index = self.single(heap_key, host)?;
+                        if let Some(resource) = host.make_held(index, &view) {
+                            self.held.push(HeldResource(resource));
+                        }
+                        readable(list, kind, &view, None);
+                        if let Some(w) = words.get_mut(start + 2 * k as usize) {
+                            *w = pack_table_word(index, host);
+                            if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
+                                *m |= shadex_shader::emit::place::RAW_VIEW;
+                            }
                         }
                     }
                 }
@@ -7892,6 +7919,49 @@ fn half_twins(
         }
     }
     twins
+}
+
+/// For the table at `table`, the entries among the shader's dword places
+/// there (`raw`, their dwords, `HostShader::dword_views`) whose view is one
+/// `crate::rawviews::twin` shows raw: (entry, the kind the layout names it
+/// as, the raw view to show at it). A view that is not a typed unordered
+/// access buffer view of whole dword channels has none: its element keeps
+/// the typed store with its read.
+fn raw_places(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    raw: &[u32],
+    entries: &[u32],
+    at: &[u16],
+) -> Vec<(u32, ResourceType, View)> {
+    let mut places = Vec::new();
+    for &dword in raw {
+        let k = dword / 8;
+        let handle = table + u64::from(k) * 32;
+        // (An entry past the heap's end has no record: the list names the
+        // null slot, and nothing is stored through it there.)
+        if heap.index(handle).is_none() || places.iter().any(|p: &(u32, ResourceType, View)| p.0 == k) {
+            continue;
+        }
+        let view = if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            Some(taken.view().clone())
+        } else {
+            crate::descriptor::view(handle)
+        };
+        let Some(twin) = view.as_ref().and_then(crate::rawviews::twin) else {
+            continue;
+        };
+        let kind = at
+            .get(k as usize)
+            .and_then(|&i| usize::from(i).checked_sub(1))
+            .and_then(|i| entries.get(i))
+            .map_or(ResourceType::Uav, |&e| entry_kind(e));
+        places.push((k, kind, twin));
+    }
+    places
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

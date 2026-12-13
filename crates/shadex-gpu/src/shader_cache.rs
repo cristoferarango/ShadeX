@@ -145,7 +145,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3 records the table places stored through a raw view.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -300,6 +301,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, dword);
     }
     word(&mut out, s.half_accesses);
+    word(&mut out, s.dword_views.len() as u32);
+    for &(slot, dword) in &s.dword_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    word(&mut out, s.dword_accesses);
     for n in s.lds_meetings {
         word(&mut out, n);
     }
@@ -388,6 +395,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let half_accesses = r.word()?;
+    let n = r.word()? as usize;
+    let mut dword_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        dword_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let dword_accesses = r.word()?;
     let lds_meetings = [r.word()?, r.word()?];
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
@@ -411,6 +424,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_indexed_views,
         half_views,
         half_accesses,
+        dword_views,
+        dword_accesses,
         lds_meetings,
         constant_reads,
         slot_views,
@@ -490,6 +505,8 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,
+            dword_views: Vec::new(),
+            dword_accesses: 0,
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),

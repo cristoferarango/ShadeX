@@ -333,6 +333,8 @@ mod tests {
                 root_indexed_views: res.root_indexed_views.clone(),
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
+                dword_views: l.dword_views,
+                dword_accesses: l.dword_accesses,
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,

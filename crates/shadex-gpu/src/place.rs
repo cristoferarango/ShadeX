@@ -29,10 +29,16 @@ pub(crate) fn word(view: &View) -> u32 {
     if stride > 0 || raw {
         return 0;
     }
-    let Some((element, channels, width, class)) = layout(format) else {
-        return 0;
-    };
-    Place { element, width, channels, class }.encode()
+    place(format).map_or(0, Place::encode)
+}
+
+/// The place a typed buffer view of DXGI `format` has: its element's bytes,
+/// its channels, the bytes each takes and how they convert. `None` for a
+/// format whose layout this table does not name (a typeless, depth, sRGB or
+/// video one), and for the numbers that are no DXGI format at all.
+pub(crate) fn place(format: u32) -> Option<Place> {
+    let (element, channels, width, class) = layout(format)?;
+    Some(Place { element, width, channels, class })
 }
 
 /// A typed buffer view of DXGI `format`'s element: its bytes, its channels,

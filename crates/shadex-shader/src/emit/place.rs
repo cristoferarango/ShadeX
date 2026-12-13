@@ -21,7 +21,9 @@
 //! - bits 7..8: channels minus one (1..=4);
 //! - bits 9..11: the class ([`Class`]), how the channels convert;
 //! - bit 12: typed, a typed buffer view; 0 for a structured or raw one;
-//! - bits 13..31: free.
+//! - bit 13: the view the host holds here is a raw buffer view of the same
+//!   bytes ([`RAW_VIEW`]), so a store of some channels is their dwords;
+//! - bits 14..31: free.
 //!
 //! Nothing is stored twice: the element's size is the channels' count times
 //! their width for every format but the packed ones ([`Class::Packed`]: two
@@ -52,8 +54,17 @@ pub const CLASS_SHIFT: u32 = 9;
 pub const CLASS_MASK: u32 = 0x7 << CLASS_SHIFT;
 /// A typed buffer view (0: a structured or raw one, or none).
 pub const TYPED: u32 = 1 << 12;
+/// The host holds a raw buffer view of the same bytes at this place, and the
+/// program's raw accesses there are the console's own byte enables: set where
+/// the view's channels are whole dwords in memory and need no conversion
+/// ([`Place::whole_dwords`]) and every access the program makes through the
+/// place is one a raw store writes ([`super::Lower::places_stored_as_dwords`]).
+/// A store of some of the channels then writes those dwords and nothing else,
+/// where a typed UAV store must write all four (DXIL refuses any other mask),
+/// and a wave's store no longer puts back the channels another wave wrote.
+pub const RAW_VIEW: u32 = 1 << 13;
 /// The bits of the word this table uses.
-pub const USED: u32 = ELEMENT_MASK | WIDTH_MASK | CHANNELS_MASK | CLASS_MASK | TYPED;
+pub const USED: u32 = ELEMENT_MASK | WIDTH_MASK | CHANNELS_MASK | CLASS_MASK | TYPED | RAW_VIEW;
 
 /// The bits past those this table uses. They hold no size and no offset of a
 /// view: a bound a stage needs travels in the fields above (a count of
@@ -184,6 +195,15 @@ impl Place {
         }
         Some((0, channels * self.width))
     }
+
+    /// Whether the element's channels are whole dwords in memory whose bytes
+    /// are the bits a store of them gives, with nothing to convert: a float,
+    /// unsigned or signed channel of four bytes, and no packed element. A
+    /// store of some of the channels is then those dwords through a raw view
+    /// of the same bytes ([`RAW_VIEW`]), the console's own byte enables.
+    pub const fn whole_dwords(self) -> bool {
+        self.class.raw() && self.width == 4 && self.element == self.channels * 4
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +284,31 @@ mod tests {
         assert!(unorm.class.normalized() && !unorm.class.raw() && !unorm.class.integer());
         let scaled = Place { class: Class::Uscaled, ..integer };
         assert!(!scaled.class.integer() && !scaled.class.raw() && !scaled.class.normalized());
+    }
+
+    /// A place whose channels are whole dwords needs no conversion, so a
+    /// store of some of them is their dwords through a raw view; one whose
+    /// channels are narrower, packed, or converted keeps the typed store.
+    #[test]
+    fn only_whole_dword_channels_are_raw() {
+        for class in [Class::Float, Class::Uint, Class::Sint] {
+            for channels in 1..=4u32 {
+                let place = Place { element: 4 * channels, width: 4, channels, class };
+                assert!(place.whole_dwords(), "{place:?}");
+                // A padded element (no format of this table has one) is not
+                // its channels' bytes.
+                let padded = Place { element: 4 * channels + 4, ..place };
+                assert!(!padded.whole_dwords(), "{padded:?}");
+            }
+        }
+        for class in [Class::Unorm, Class::Snorm, Class::Uscaled, Class::Sscaled, Class::Packed] {
+            let narrow = Place { element: 4, width: 1, channels: 4, class };
+            assert!(!narrow.whole_dwords(), "{narrow:?}");
+        }
+        // R32G32B32: three dwords (an element of 12 bytes is not a power of
+        // two, and its stride is its own: the host's window allows it).
+        assert!(Place { element: 12, width: 4, channels: 3, class: Class::Float }.whole_dwords());
+        // R16G16B16A16_FLOAT: four channels of two bytes.
+        assert!(!Place { element: 8, width: 2, channels: 4, class: Class::Float }.whole_dwords());
     }
 }
