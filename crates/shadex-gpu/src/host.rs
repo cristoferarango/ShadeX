@@ -16227,6 +16227,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::descriptor::host::heapstat::line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

@@ -301,9 +301,9 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
+        let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -311,21 +311,72 @@ pub(crate) fn probe_view_limit() {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
-            made.is_ok()
+            }
         };
+        let fits = |count: u32| -> bool { make(count).is_ok() };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
+        // `SHADEX_VIEW_HEAP=portable` or `wide` names the heap to hold, for
+        // looking at one picture both ways: the wide heap is what a host that
+        // takes it holds, and the portable one is what the title's slots are
+        // clamped in without the wide shaders. Neither is taken when it cannot
+        // be: a heap the card refuses is not asked for, and neither is the wide
+        // one without all the wide variants.
+        let asked = std::env::var("SHADEX_VIEW_HEAP").ok();
+        let wide = match asked.as_deref() {
+            Some("portable") => false,
+            Some(want) => {
+                if want != "wide" {
+                    tracing::warn!(
+                        asked = want,
+                        "SHADEX_VIEW_HEAP is neither portable nor wide: choosing as usual"
+                    );
+                }
+                missing_wide_variants == 0 && fits(UNCAPPED_VIEWS)
+            }
+            None => missing_wide_variants == 0 && fits(UNCAPPED_VIEWS),
         };
+        let views = if wide { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
         tracing::info!(
             views,
             missing_wide_variants,
+            asked = asked.as_deref().unwrap_or("as usual"),
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
+        // The widest shader-visible heap the card takes, when the wide one was
+        // refused: D3D12 lets one hold 1,000,000 views and some drivers take
+        // more, so the ceiling is a property of the card, not a number to
+        // assume. The title's slots are clamped less the wider the heap, and
+        // its request (it asks for 1,245,184) is named beside it: the two
+        // together say whether the title's slots fit at all.
+        if !wide {
+            let mut largest = 0;
+            let mut refused = String::new();
+            for count in [
+                PORTABLE_VIEWS,
+                1_048_576,
+                1_200_000,
+                1_245_186,
+                1_310_720,
+                1_500_000,
+                UNCAPPED_VIEWS,
+            ] {
+                match make(count) {
+                    Ok(_) => largest = count,
+                    Err(e) => {
+                        if refused.is_empty() {
+                            refused = e.to_string();
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                largest,
+                refused = refused.as_str(),
+                "host view heaps: the widest shader-visible heap the card takes holds {largest} views (D3D12's own \
+                 limit is 1,000,000; a driver may take more)"
+            );
+        }
         shadex_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
         tracing::debug!(
@@ -357,19 +408,301 @@ pub(super) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
 
-/// Diagnostics: the highest title slot a device call wrote (plus one; 0:
-/// none), and the writes at or past the host's title slots.
-#[cfg(feature = "diagnostics")]
-pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// What the view heap holds, and how much of the title's own space it is
+/// asked for, counted as it happens and printed every half minute
+/// ([`heapstat::line`], every build). The evidence a decision about the
+/// heap's size needs: how high the title's slots really reach, whether any
+/// of them falls outside the space the host gives it, and how much of the
+/// space kept for the lists is used.
+///
+/// **Writes and reads are counted apart.** A *write* is a device call that
+/// makes or copies a descriptor into a title slot: the title populating
+/// its heap. A *read* is a draw's table naming a title slot: a slot a
+/// shader is about to read. A write past the end of the title's slots is a
+/// view the host drops; a read there is a shader shown a null. A shader's
+/// own computed index (a root constant naming a slot) is not seen here: it
+/// is read on the card, and the counter that bounds it is the highest slot
+/// the title ever wrote, since an index into an unwritten slot shows a null
+/// with or without the host's clamp.
+///
+/// Each event is one relaxed atomic at most, taken where the slot is
+/// already mirrored (`HostHeap::make_from`), and the high-water marks are
+/// read first and only written when they would move: no lock is added to
+/// any path, and the draw path pays a load and a compare.
+pub(crate) mod heapstat {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::View;
+
+    /// Who named the slot: the title's write (a device call), a draw's
+    /// table, a submission's drain. Counted apart because the first is the
+    /// title's own reach and the others are what a shader is shown.
+    pub(crate) const WRITE: usize = 0;
+    pub(crate) const DRAW: usize = 1;
+    pub(crate) const DRAIN: usize = 2;
+    const WHO: usize = 3;
+
+    /// A kind of descriptor a slot names, as the record the layer holds
+    /// says: a constant buffer view, a shader resource view, an unordered
+    /// access view, a sampler, or a view of memory with no resource object
+    /// (a placed view, which is a shader resource or an unordered access
+    /// view of the title's own memory).
+    pub(crate) const CBV: usize = 0;
+    pub(crate) const SRV: usize = 1;
+    pub(crate) const UAV: usize = 2;
+    pub(crate) const SAMPLER: usize = 3;
+    pub(crate) const PLACED: usize = 4;
+    const KINDS: usize = 5;
+    const KIND_NAMES: [&str; KINDS] = [
+        "constant buffer views",
+        "shader resource views",
+        "unordered access views",
+        "samplers",
+        "placed views (shader resource or unordered, of the title's own memory)",
+    ];
+
+    /// The highest title slot index seen, plus one (0: none), the count
+    /// seen, and those at or past the end of the title's slots in the host
+    /// heap with the highest of them.
+    struct Counter {
+        highest: AtomicU64,
+        seen: AtomicU64,
+        past: AtomicU64,
+        past_highest: AtomicU64,
+    }
+
+    impl Counter {
+        const fn new() -> Self {
+            Self {
+                highest: AtomicU64::new(0),
+                seen: AtomicU64::new(0),
+                past: AtomicU64::new(0),
+                past_highest: AtomicU64::new(0),
+            }
+        }
+    }
+
+    static COUNTS: [Counter; WHO] = [const { Counter::new() }; WHO];
+    /// Slots written, by what they name.
+    static KINDS_WRITTEN: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    /// Title slots given back to the title's pool, and those of them that
+    /// held a buffer view.
+    static FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Single slots (the lists' region): the peak held at once, the runs
+    /// taken, the takes refused for no free run, and the slots of the
+    /// region.
+    static SINGLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    const SINGLES_PEAK: usize = 0;
+    const SINGLES_TAKEN: usize = 1;
+    const SINGLES_REFUSED: usize = 2;
+    const SINGLES_SLOTS: usize = 3;
+
+    /// What the heap was made with: slots, bytes a slot, the end of the
+    /// title's slots, the title's own request, what the host holds of it,
+    /// and how many view heaps the title made.
+    static HEAP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    const HEAP_SIZE: usize = 0;
+    const HEAP_STEP: usize = 1;
+    const HEAP_END: usize = 2;
+    const HEAP_REQUESTED: usize = 3;
+    const HEAP_FITTED: usize = 4;
+    const HEAP_MADE: usize = 5;
+
+    /// [`Counter::highest`] moves to `index` if it is higher.
+    fn highest(cell: &AtomicU64, index: u32) {
+        let index = u64::from(index) + 1;
+        if cell.load(Relaxed) < index {
+            cell.fetch_max(index, Relaxed);
+        }
+    }
+
+    /// A slot of a view heap was named by `who` (`WRITE`, `DRAW` or
+    /// `DRAIN`) at `index`, `past` the end of the title's slots when the
+    /// host does not hold it.
+    pub(crate) fn slot(who: usize, index: u32, past: bool) {
+        let Some(c) = COUNTS.get(who) else { return };
+        highest(&c.highest, index);
+        // (A draw's reads are not counted here: they come at every table
+        // entry of every draw, and the entry count is `drawstat`'s.)
+        if who != DRAW {
+            c.seen.fetch_add(1, Relaxed);
+        }
+        if past {
+            c.past.fetch_add(1, Relaxed);
+            highest(&c.past_highest, index);
+        }
+    }
+
+    /// The descriptor `view` the title wrote is of its kind.
+    pub(crate) fn wrote(view: &View) {
+        let kind = match view {
+            View::Constant(..) => CBV,
+            View::Shader(..) => SRV,
+            View::Unordered(..) => UAV,
+            View::Sampler(_) | View::ConsoleSampler(_) => SAMPLER,
+            View::Placed(..) => PLACED,
+        };
+        KINDS_WRITTEN[kind].fetch_add(1, Relaxed);
+    }
+
+    /// A title slot was given back to the title's pool, holding `buffer`
+    /// view.
+    pub(crate) fn freed(buffer: bool) {
+        FREED[0].fetch_add(1, Relaxed);
+        if buffer {
+            FREED[1].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A view heap was made: `size` slots, `step` bytes each, the title's
+    /// slots ending at `end`, the title having asked for `requested` and
+    /// the host holding `fitted` of them.
+    pub(crate) fn heap(size: u32, step: u32, end: u32, requested: u32, fitted: u32) {
+        HEAP[HEAP_MADE].fetch_add(1, Relaxed);
+        // (The first heap made is the one that holds the lists' regions;
+        // a heap the title makes again after it holds none.)
+        if HEAP[HEAP_SIZE].load(Relaxed) == 0 {
+            for (cell, value) in [
+                (HEAP_SIZE, size),
+                (HEAP_STEP, step),
+                (HEAP_END, end),
+                (HEAP_REQUESTED, requested),
+                (HEAP_FITTED, fitted),
+            ] {
+                HEAP[cell].store(u64::from(value), Relaxed);
+            }
+        }
+        SINGLES[SINGLES_SLOTS].store(u64::from(super::SINGLES), Relaxed);
+    }
+
+    /// `taken` single slots are held at once now, of `slots`.
+    pub(crate) fn singles(taken: u32) {
+        highest(&SINGLES[SINGLES_PEAK], taken);
+    }
+
+    /// A run of single slots was taken; or refused for no free run.
+    pub(crate) fn singles_taken() {
+        SINGLES[SINGLES_TAKEN].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn singles_refused() {
+        SINGLES[SINGLES_REFUSED].fetch_add(1, Relaxed);
+    }
+
+    fn load(cell: &AtomicU64) -> u64 {
+        cell.load(Relaxed)
+    }
+
+    /// Whether a line kept to one every `every` ms is due at `now`: the
+    /// first caller at or past `next` moves it on.
+    fn due(next: &AtomicU64, now: u64, every: u64) -> bool {
+        let at = next.load(Relaxed);
+        now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+    }
+
+    /// The line, every half minute, in every build.
+    pub(crate) fn line() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !due(&NEXT, crate::host::now_ms(), 30_000) {
+            return;
+        }
+        let size = load(&HEAP[HEAP_SIZE]);
+        if size == 0 {
+            return;
+        }
+        let (step, end) = (load(&HEAP[HEAP_STEP]), load(&HEAP[HEAP_END]));
+        let (requested, fitted) = (load(&HEAP[HEAP_REQUESTED]), load(&HEAP[HEAP_FITTED]));
+        let made = load(&HEAP[HEAP_MADE]);
+        tracing::info!(
+            "view heap: {size} slots of {step} bytes ({:.1} MB), the title's {fitted} of the {requested} it asked \
+             for (its slots end at {end}); {made} view heaps made",
+            size as f64 * step as f64 / (1024.0 * 1024.0),
+        );
+        let high = |c: &Counter| load(&c.highest).saturating_sub(1);
+        let past_high = |c: &Counter| load(&c.past_highest).saturating_sub(1);
+        let [w, d, r] = [WRITE, DRAW, DRAIN].map(|who| &COUNTS[who]);
+        tracing::info!(
+            "  title slots since the start: written up to {} ({} writes, {} at or past {end}); named by a draw's \
+             tables up to {}, {} of them at or past it, a shader reads a null there; named by a drain up to {}, {} \
+             past; the highest write past the end {}",
+            high(w),
+            load(&w.seen),
+            load(&w.past),
+            high(d),
+            load(&d.past),
+            high(r),
+            load(&r.past),
+            past_high(w),
+        );
+        let kinds: Vec<String> = (0..KINDS)
+            .map(|k| format!("{} {}", KIND_NAMES[k], load(&KINDS_WRITTEN[k])))
+            .collect();
+        tracing::info!(
+            "  slots the title wrote, by what they name (its view and sampler heaps): {}; given back to its pool {} \
+             ({} of them holding a buffer view)",
+            kinds.join(", "),
+            load(&FREED[0]),
+            load(&FREED[1]),
+        );
+        let slots = load(&SINGLES[SINGLES_SLOTS]).max(1);
+        let peak = load(&SINGLES[SINGLES_PEAK]).saturating_sub(1);
+        tracing::info!(
+            "  single slots: the peak held at once {peak} of {slots} ({:.1}%), {} runs taken, {} refused for no \
+             free run",
+            peak as f64 * 100.0 / slots as f64,
+            load(&SINGLES[SINGLES_TAKEN]),
+            load(&SINGLES[SINGLES_REFUSED]),
+        );
+        let (staged, handed, free) = crate::descriptor::stage::region_usage();
+        let staged_slots = u64::from(staged).max(1);
+        tracing::info!(
+            "  staged views: {handed} of {staged} ever handed out ({:.1}%), {free} given back and not taken again",
+            handed as f64 * 100.0 / staged_slots as f64,
+        );
+    }
+
+    /// Of `who` (`WRITE`, `DRAW` or `DRAIN`), the highest slot index named
+    /// and how many of them fell at or past the end of the title's slots.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn counts(who: usize) -> (u64, u64) {
+        let Some(c) = COUNTS.get(who) else { return (0, 0) };
+        (load(&c.highest).saturating_sub(1), load(&c.past))
+    }
+
+    /// Every count as it stands, a zero heap and all (for the tests, which
+    /// check that a count moved and not what it moved to: the counters are
+    /// the run's).
+    #[cfg(test)]
+    pub(crate) fn snapshot() -> [u64; 13] {
+        let [w, d, r] = [WRITE, DRAW, DRAIN].map(|who| &COUNTS[who]);
+        [
+            load(&w.seen),
+            load(&w.highest),
+            load(&w.past),
+            load(&w.past_highest),
+            load(&d.seen),
+            load(&d.highest),
+            load(&d.past),
+            load(&d.past_highest),
+            load(&r.seen),
+            load(&r.highest),
+            load(&r.past),
+            load(&KINDS_WRITTEN[CBV]),
+            load(&FREED[0]),
+        ]
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        // What the title asked for, before the heap's own count takes the
+        // name: the two together say how much of its space it is given.
+        let requested = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -481,6 +814,15 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap: made");
+        if !sampler {
+            heapstat::heap(
+                size,
+                step,
+                if null == 0 { count } else { title_end(size) },
+                requested,
+                count,
+            );
+        }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -1002,11 +1344,12 @@ pub(crate) mod drawstat {
             v[REPEAT_COMPARED],
             v[REPEAT_DIFFERENT],
         );
-        let [highest, past] = super::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
+        let writes = super::heapstat::counts(super::heapstat::WRITE);
         tracing::debug!(
             "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
-            highest.saturating_sub(1),
+            writes.0,
             shadex_shader::emit::view_title_limit(),
+            past = writes.1,
         );
     }
 }
@@ -1078,6 +1421,7 @@ impl HostHeap {
             }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            heapstat::singles_refused();
             if dynamic_refusal_due(failures) {
                 tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
             }
@@ -1093,6 +1437,10 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        // Diagnostics: the peak held at once (the region's own count minus
+        // what is free, exact under this lock) and the run just taken.
+        heapstat::singles(self.dynamic - self.free.load(std::sync::atomic::Ordering::Relaxed));
+        heapstat::singles_taken();
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
         *next = ((first + n) % self.dynamic as usize) as u32;
@@ -1354,7 +1702,12 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+        // Diagnostics: the title's slots given back, for the heap line.
+        if !self.sampler {
+            heapstat::freed(buffer);
+        }
+        if buffer {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
@@ -1714,15 +2067,17 @@ impl HostHeap {
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = shadex_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
-        // Diagnostics: the title slots device calls write (they must lie
-        // below the host's own regions).
-        #[cfg(feature = "diagnostics")]
-        if !for_draw {
-            use std::sync::atomic::Ordering::Relaxed;
-            DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
-            if index >= self.count {
-                DEVICE_WRITES[1].fetch_add(1, Relaxed);
-            }
+        // Diagnostics (every build): how high the title's slots reach, and
+        // how many of them fall past the space the host gives it
+        // ([`heapstat`]). A sampler heap has no title slots to clamp, so it
+        // is not counted.
+        if !self.sampler {
+            let who = match by {
+                By::Write => heapstat::WRITE,
+                By::Draw => heapstat::DRAW,
+                By::Drain => heapstat::DRAIN,
+            };
+            heapstat::slot(who, index, index >= self.count);
         }
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -1866,6 +2221,12 @@ impl HostHeap {
             }
             return None;
         };
+        // Diagnostics: what kind of descriptor the title's slot names, for
+        // the write paths only (a draw re-mirrors the slots its tables
+        // name, and those are counted as reads).
+        if !for_draw {
+            heapstat::wrote(&view);
+        }
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
@@ -4417,6 +4778,62 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `title_end` must agree, slot for slot, with `view_heap_layout.hlsli`,
+    /// which is what every replacement shader compiles against: the title's
+    /// slots end where `title_end` says, the single slots start at
+    /// `HEAP_VIEW_SLOT`, and the last slot is `NULL_SLOT`. The two numbers
+    /// below are the header's own arithmetic
+    /// (`NULL_SLOT = size - 1`, `TITLE_LIMIT = NULL_SLOT - 1 - (1 << 17) - (1 << 18)`)
+    /// for the two heaps the build makes (`1_000_000`, `2_097_152`): the
+    /// portable one and the wide one the title's 1_245_184 slots need.
+    #[test]
+    fn the_title_slots_end_where_the_shaders_layout_says() {
+        for (size, end, single) in [
+            (PORTABLE_VIEWS, 606_782, 606_783),
+            (UNCAPPED_VIEWS, 1_703_934, 1_703_935),
+        ] {
+            assert_eq!(title_end(size), end, "title_end({size})");
+            assert_eq!(title_end(size) + 1, single, "HEAP_VIEW_SLOT at {size}");
+            // The null slot is the heap's last, and both regions fit between.
+            assert_eq!(size - 1, single + SINGLES + STAGED, "NULL_SLOT at {size}");
+        }
+        // The wide heap covers what the title asked for (1_245_184 slots);
+        // the portable one does not, which is why the wide one is taken.
+        assert!(title_end(UNCAPPED_VIEWS) >= 1_245_184);
+        assert!(title_end(PORTABLE_VIEWS) < 1_245_184);
+    }
+
+    /// The heap's counters keep the title's writes and the draws' reads
+    /// apart: a write is counted and moves the write high-water mark, a
+    /// draw moves only its own (its entry count is `drawstat`'s), and only
+    /// a slot named past the end of the title's slots moves a `past` count.
+    #[test]
+    fn the_heap_counters_keep_writes_and_reads_apart() {
+        let before = heapstat::snapshot();
+        heapstat::slot(heapstat::WRITE, 90_000, false);
+        heapstat::slot(heapstat::WRITE, 5, true);
+        heapstat::slot(heapstat::DRAW, 700_000, true);
+        let after = heapstat::snapshot();
+        // Writes: two seen, the highest at 90000, one past, the highest of
+        // those at 5 (both stored plus one, so that 0 means none).
+        assert!(after[0] >= before[0] + 2, "writes counted: {after:?}");
+        assert!(after[1] >= 90_001, "highest write: {after:?}");
+        assert!(after[2] >= before[2] + 1, "writes past the end: {after:?}");
+        assert!(after[3] >= 6, "highest write past the end: {after:?}");
+        // Reads of a draw's tables: not counted as writes, their own mark.
+        assert_eq!(after[4], before[4], "a draw is not a write: {after:?}");
+        assert!(after[5] >= 700_001, "highest read: {after:?}");
+        assert!(after[6] >= before[6] + 1, "reads past the end: {after:?}");
+        // The kinds are counted from the record, and a slot given back
+        // from the title's pool.
+        let cbvs = after[11];
+        heapstat::wrote(&View::Constant(0, 256));
+        heapstat::freed(false);
+        let last = heapstat::snapshot();
+        assert_eq!(last[11], cbvs + 1, "a constant view written: {last:?}");
+        assert!(last[12] >= after[12] + 1, "a slot given back: {last:?}");
+    }
 
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {

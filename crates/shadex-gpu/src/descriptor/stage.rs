@@ -196,6 +196,19 @@ unsafe impl Sync for Heap {}
 /// (`super::host::HostHeap::new`).
 static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 
+/// How much of the staged region is used, for the heap line
+/// (`super::host::heapstat`): its slots, the staging slots ever handed out
+/// (in blocks, so a multiple of the block size), and those given back and
+/// not taken again. A slot a thread holds in its own set until the frame
+/// ends counts as handed out: the figure is an upper bound of the region
+/// in use and never below it.
+pub(crate) fn region_usage() -> (u32, u64, u64) {
+    let Some(heap) = heap() else { return (0, 0, 0) };
+    let handed = u64::from(heap.next.load(Relaxed));
+    let free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    (heap.slots, handed, free)
+}
+
 /// Staging slots `base..base + slots` of the
 /// shader-visible view heap `heap` (its slot 0 at `cpu`, `step` bytes
 /// apart) hold the staged views; its table of raw view shifts is
