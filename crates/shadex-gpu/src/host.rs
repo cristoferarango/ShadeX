@@ -13624,13 +13624,18 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data, _) = scratch_buffer(host, len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, len);
-            return Some((place, gpu, data));
+            // A list past a chunk's size (a table whose stage selects many
+            // places, and every list bound with it) takes a chunk of its own
+            // size, which holds it exactly. It is kept with the list's other
+            // chunks, so the next bind of the same size is given it again
+            // ([`SPARE`]) rather than a new buffer each frame; nothing is
+            // placed after it (its size is its use).
+            let chunk = take_chunk(host, len)?;
+            let (data, gpu) = (chunk.data, chunk.gpu);
+            let place = place.then(|| (lent(&chunk.buffer), 0));
+            s.chunks.push((chunk, len));
+            (s.current, s.used) = (s.chunks.len() - 1, len);
+            return Some((place, gpu, data as *mut u8));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).

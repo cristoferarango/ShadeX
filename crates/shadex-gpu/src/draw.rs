@@ -1511,7 +1511,14 @@ const RECORD: usize = 2;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
-const LIST_MOST: u32 = 1 << 14;
+///
+/// A list is grown to the last place its stage selects ([`places_for`]) and
+/// to no more, so this is a guard against a wild constant, not a cap on what
+/// a title may select: 1M places is 8 MiB of records, and every descriptor
+/// heap a D3D12 title holds its resources in is smaller than that. A place
+/// past it is one no heap of the title reaches: the draw is dropped
+/// ([`picks_fit`]) rather than served a place not written.
+const LIST_MOST: u32 = 1 << 20;
 
 /// Whether a table's list holds entry `place`: the places before
 /// [`LIST_MOST`]. A place past it is one the list does not write, and a
@@ -2494,6 +2501,24 @@ mod list_reach_tests {
         // hold; `picks_fit` is what refuses it.)
         assert_eq!(places_for(0, &[LIST_MOST - 1]), LIST_MOST);
         assert_eq!(places_for(0, &[u32::MAX]), u32::MAX, "no wrap past the last place");
+    }
+
+    /// A table read through a large heap serves places far past the sixteen
+    /// thousand of a small list: the list is grown to the last place the
+    /// stage selects, and only a place past the list's most (one no heap the
+    /// title holds its resources in reaches) is refused.
+    #[test]
+    fn a_selection_deep_in_a_large_heap_fits_the_lists_most() {
+        let deep = [0, 1, 40_000, 300_000];
+        assert!(picks_fit(&deep));
+        assert_eq!(places_for(0, &deep), 300_001);
+        assert_eq!(places_for(1 << 13, &deep), 300_001, "the layout's count is kept where it is larger");
+        // (A list of as many places is 8 bytes a place: what the region
+        // asked for at a bind is, and a region past a chunk's size is given
+        // a buffer of its own.)
+        assert_eq!(places_for(0, &deep) as usize * 8, 2_400_008);
+        assert!(!picks_fit(&[LIST_MOST]));
+        assert!(picks_fit(&[LIST_MOST - 1]));
     }
 }
 
@@ -6010,21 +6035,21 @@ impl State {
                 }
             }
         }
-        // One chunk: that of the stage's own lists, written just now, else
-        // that of the first table's list. Lists elsewhere are copied into
-        // room taken for them together; if that room is in another chunk
-        // (the list's scratch memory has gone on to its next), that chunk
-        // is the bind's and the rest follow: three rounds at most, the
-        // lists in the first chunk, then those in the second.
-        let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
-        for _ in 0..3 {
-            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
-            if away == 0 {
-                break;
-            }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
+        // One buffer: the stage reads its lists through one raw view, so
+        // they must lie together. The lists of the stage's own, written just
+        // now, are the bind's when every list is in their chunk; otherwise
+        // *every* list of the bind is put in one region asked for whole,
+        // copied there from wherever it stands. A region past a chunk's size
+        // is given a buffer of its own (`HostList::scratch_words`), so a bind
+        // whose lists are large is served as one bind: never are its lists
+        // left one chunk apart, which no root view could reach at once, and
+        // never is a draw dropped for the size of a table.
+        let target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        if starts.iter().any(|p| p.chunk != target) {
+            let total: usize = starts.iter().map(|p| p.len).sum();
+            let (chunk, offset, to) = self.place(list, heap_key, host, total)?;
             let mut at = 0;
-            for p in starts.iter_mut().filter(|p| p.chunk != target) {
+            for p in starts.iter_mut() {
                 match p.source {
                     // A table's list is held a word a place, its metadata
                     // beside it ([`Built`]): the records are written as
@@ -6032,7 +6057,7 @@ impl State {
                     Source::Table(table) => {
                         let built = self.built_ref(compute, table);
                         debug_assert_eq!(p.len, RECORD * built.words.len());
-                        // SAFETY: room for `away` words at `to`, of the
+                        // SAFETY: room for `total` words at `to`, of the
                         // list's scratch memory, which nothing else writes;
                         // `at` and the list's length are within it.
                         unsafe {
@@ -6057,8 +6082,8 @@ impl State {
                 }
                 at += p.len;
             }
-            target = chunk;
         }
+        let target = starts[0].chunk;
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
