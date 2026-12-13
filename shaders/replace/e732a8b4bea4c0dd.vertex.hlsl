@@ -23,8 +23,11 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+// The slots that depend on the view heap's size come from the layout the build
+// supplies, so this program is built for both heaps (1M and 2M slots).
+#include "view_heap_layout.hlsli"
+// NULL_VIEW_SLOT is this program's name for the header's null slot, the last.
+static const uint NULL_VIEW_SLOT = NULL_SLOT;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
