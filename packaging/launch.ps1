@@ -43,6 +43,22 @@ $opt = @{
     # O bien native, ultra quality, quality, balanced, performance,
     # ultra performance.
     upscaler_mode = 'auto'
+    # Que reescala: auto, off, dlss, fsr, dittosr.
+    upscaler = 'auto'
+    # Fotogramas generados entre los del titulo: auto, off, 2x ... 6x.
+    frame_generation = 'auto'
+    # Quien los genera: auto, dlss, fsr, mvfg, ditto.
+    frame_generator = 'auto'
+    # NVIDIA Reflex: auto, off, on, boost.
+    reflex = 'auto'
+    # Nitidez del reescalado: auto, off, 0.1 ... 1.
+    sharpening = 'auto'
+    # Salida HDR10: auto, off, on.
+    hdr = 'auto'
+    # Detalle de texturas: auto, full, 1 level down, 2 levels down.
+    texture_detail = 'auto'
+    # Consola emulada: series-x o series-s.
+    console = 'series-x'
 }
 
 if (Test-Path $ini) {
@@ -81,6 +97,27 @@ if ($opt['cores'] -notin 'fast', 'free', 'title') {
 
 if ($opt['card_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
     throw "${ini}: card_budget is default or a number of MB, not $($opt['card_budget'])"
+}
+
+# Las de imagen: si no son "auto", tienen que ser un valor que el motor conozca.
+$imageKeys = @{
+    upscaler         = @('auto', 'off', 'dlss', 'fsr', 'dittosr')
+    frame_generation = @('auto', 'off', '2x', '3x', '4x', '5x', '6x')
+    frame_generator  = @('auto', 'dlss', 'fsr', 'mvfg', 'ditto')
+    reflex           = @('auto', 'off', 'on', 'boost')
+    sharpening       = @('auto', 'off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1')
+    hdr              = @('auto', 'off', 'on')
+    texture_detail   = @('auto', 'full', '1 level down', '2 levels down')
+    console          = @('series-x', 'series-s')
+}
+foreach ($k in $imageKeys.Keys) {
+    if ($opt[$k] -notin $imageKeys[$k]) {
+        throw "${ini}: $k is one of $($imageKeys[$k] -join ', '), not $($opt[$k])"
+    }
+}
+# El generador de fotogramas necesita un reescalado que lo alimente.
+if ($opt['frame_generation'] -ne 'auto' -and $opt['frame_generation'] -ne 'off' -and $opt['upscaler'] -eq 'off') {
+    throw "${ini}: frame_generation = $($opt['frame_generation']) needs upscaler = dlss, fsr or dittosr"
 }
 
 # Clear previous SHADEX environment variables
@@ -376,7 +413,8 @@ if (Test-Path -LiteralPath $buildFile) {
 }
 
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
-Write-Host "look high (GI Ray Traced), cap=$($opt['frame_rate']) + FG 2x"
+$fgSay = if ($opt['frame_generation'] -eq 'auto') { 'auto' } else { $opt['frame_generation'] }
+Write-Host "look high (GI Ray Traced), cap=$($opt['frame_rate']) + FG $fgSay (generador $($opt['frame_generator']))"
 if ($monitor) {
     Write-Host "monitor: $($monitor.Width)x$($monitor.Height) at $($monitor.Hz) Hz"
 } else {

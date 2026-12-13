@@ -519,7 +519,7 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
+            let (each, gen_name, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
@@ -550,6 +550,22 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // Frame generation: what is making the pictures between the
+            // title's frames, how many to each, and the rate the swap chain
+            // is handed while it runs. Off, it says so plainly: a panel that
+            // says nothing left it unclear whether it was on.
+            rows.push(line(
+                "FG",
+                if each > 1 {
+                    match shown {
+                        Some(rate) => format!("{gen_name} {each}x  {rate:.0} fps"),
+                        None => format!("{gen_name} {each}x"),
+                    }
+                } else {
+                    "off".to_owned()
+                },
+                if each > 1 { Tone::Rgb(GENERATED) } else { Tone::Dim },
+            ));
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
