@@ -523,12 +523,16 @@ mod gpu {
             body.extend(mubuf(op, 1, 5, 12, true, 0)); // store the first channels of v1..
             let shader = build_cs_with_table_entry(&body, false, Some((0, ResourceType::Uav)), |lowered| {
                 // A store of four channels reads nothing first; one of fewer
-                // reads the view's four, keeps those the opcode does not
-                // name, and stores all four under a full mask (the validator
-                // lets a typed UAV store write nothing less).
+                // writes the element whole where the place's word says the
+                // store names all its channels (the word counts 1..4, so the
+                // code cannot know), and reads the view's four in the other
+                // arm, keeping those the opcode does not name, and stores all
+                // four under a full mask (the validator lets a typed UAV
+                // store write nothing less).
                 let store = ("dx.op.bufferStore.f32".to_owned(), [0x100a, 0x409], Some(15));
                 let mut want = Vec::new();
                 if channels < 4 {
+                    want.push(store.clone());
                     want.push(("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None));
                 }
                 want.push(store);
@@ -636,6 +640,129 @@ mod gpu {
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A typed store whose view the program loads from a table reads the
+    /// place's metadata word with the slot: the record's second dword, at
+    /// `8 * index + 4` (the slot at `8 * index`; `draw::RECORD`), which is why
+    /// a table place's slot and word are one `rawBufferLoad.i32` of two
+    /// dwords each. The word's channels field (shifted down
+    /// `place::CHANNELS_SHIFT` bits, masked to two) decides whether the store
+    /// writes the element whole or must read the rest of it first: DXIL
+    /// refuses a typed store of fewer than all four values with a mask that is
+    /// not all four ("store on typed uav must write to all four components of
+    /// the UAV"), so a partial store writes the element back as it read it,
+    /// and a whole one need not read it at all.
+    #[test]
+    fn a_typed_store_through_a_table_place_reads_the_record_metadata_word() {
+        // v1 = 1.0, v2 = 2.0; buffer_store_format_xy of them at element v0
+        // through the descriptor place 0 of the table loaded into s[8:11].
+        let body = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&vop1_lit(0x01, 1, 1.0f32.to_bits()));
+            b.extend_from_slice(&vop1_lit(0x01, 2, 2.0f32.to_bits()));
+            b.extend_from_slice(&mubuf(0x05, 1, 0, 8, true, 0));
+            b
+        };
+        let (_, ops) = super::super::shader::recording(|| build_valu_cs(&body));
+        // Two stores, one per arm of the branch on the word's channels: the
+        // element whole, or read and written back. (The place's slot and its
+        // word are the two dwords of one record: see the runtime test below.)
+        assert_eq!(ops.iter().filter(|o| *o == "bufferStore.f32").count(), 2, "a store per arm: {ops:?}");
+        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "the kept arm reads first: {ops:?}");
+        // A store of all four channels writes the element whole: one store,
+        // no read, the word's channels field no longer a branch.
+        let (_, whole) = super::super::shader::recording(|| {
+            build_valu_cs(&{
+                let mut b = Vec::new();
+                for k in 0..4u8 {
+                    b.extend_from_slice(&vop1_lit(0x01, 1 + k, (k as f32).to_bits()));
+                }
+                b.extend_from_slice(&mubuf(0x07, 1, 0, 8, true, 0));
+                b
+            })
+        });
+        assert_eq!(whole.iter().filter(|o| *o == "bufferStore.f32").count(), 1, "four channels: one store: {whole:?}");
+        assert!(!whole.iter().any(|o| o == "bufferLoad.f32"), "four channels: nothing read first: {whole:?}");
+    }
+
+    /// A place of a table is one eight-byte record: its slot, then its
+    /// metadata word (`draw::RECORD`). The program takes the table's second
+    /// place (console table byte 32) and stores `format_xy` of (9, 8) at each
+    /// lane's element through that place's typed view:
+    ///
+    /// - the slot at `8 * 1` names the heap's second slot, so the store lands
+    ///   in the buffer's second half and the first is untouched;
+    /// - the word at `8 * 1 + 4` says the element has the channels it has, so
+    ///   a four-channel element keeps z and w as the seed left them, and a
+    ///   two-channel one is written whole (z and w zero).
+    ///
+    /// The two cases fail differently when the arithmetic is wrong: a slot
+    /// read at `4 * 1` (the old four-byte record) names the heap's first
+    /// slot, and a word read at `8 * 1` (the slot's own dword) says the
+    /// seed's record has one channel, so both land in the first half or
+    /// write z and w zero there.
+    #[test]
+    fn a_table_place_is_one_eight_byte_record_of_slot_and_metadata() {
+        use super::super::place::{Class, Place};
+        let mut body = vec![s_mov_b32(13, 128 + 32)];
+        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13)); // the table's place 1
+        body.extend_from_slice(&vop1_lit(0x01, 1, 9.0f32.to_bits()));
+        body.extend_from_slice(&vop1_lit(0x01, 2, 8.0f32.to_bits()));
+        body.extend_from_slice(&mubuf(0x05, 1, 0, 8, true, 0)); // format_xy
+        let shader = build_two_view_cs(&body);
+        let seed = [7.0f32.to_bits(); 4];
+        let word = |channels: u32| Place { element: 4 * channels, width: 4, channels, class: Class::Float }.encode();
+        let cases = [
+            // place 1's word says four channels: the seed's z and w stay.
+            ([[0, word(4)], [1, word(4)]], [9.0f32.to_bits(), 8.0f32.to_bits(), seed[2], seed[3]]),
+            // ...or two: the store writes the element whole.
+            ([[0, word(4)], [1, word(2)]], [9.0f32.to_bits(), 8.0f32.to_bits(), 0, 0]),
+        ];
+        let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        let mut skipped = Vec::new();
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    skipped.push(format!("{backend}: no device: {e}"));
+                    continue;
+                }
+            };
+            clear_debug_messages(&host);
+            if let Err(e) = host.compute_pipeline(&shader) {
+                eprintln!("{backend}: no pipeline: {e}");
+                skipped.push(format!("{backend}: no pipeline: {e}"));
+                continue;
+            }
+            for (records, want) in cases {
+                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true) {                    Ok(words) => words,
+                    Err(e) => panic!("{backend}: {e}"),
+                };
+                // The first half (the heap's first slot: bytes 0..256) keeps
+                // the seed entire: nothing stored through it.
+                for (k, word) in words[..64].iter().enumerate() {
+                    if *word != seed[k % 4] {
+                        wrong.push(format!("{backend}: dword {k} of the first half is {word:#010x}, want {:#010x}", seed[k % 4]));
+                    }
+                }
+                // The second half: each of its 16 elements named xy.
+                for e in 0..16usize {
+                    for (c, want) in want.iter().enumerate() {
+                        let got = words[64 + 4 * e + c];
+                        if got != *want {
+                            wrong.push(format!("{backend}: element {e} dword {c} is {got:#010x}, want {want:#010x}"));
+                        }
+                    }
+                }
+            }
+            ran.push(backend);
+        }
+        eprintln!("ran: {ran:?}; skipped ({}): {}", skipped.len(), skipped.join("; "));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
     /// against concurrent shader-lowering tests in this module.
@@ -2019,6 +2146,20 @@ mod gpu {
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
     /// 128 dwords after the run.
     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
+        run_two_views_with(host, shader, &[[0, 0], [1, 0]], None, false)
+    }
+
+    /// [`run_two_views`] with the table's two records (`[slot, metadata word]` each, the
+    /// host's `draw::RECORD` of eight bytes), the buffer seeded with `seed` (four dwords per
+    /// element, 16 elements per half) before the dispatch, and both heap slots typed
+    /// `R32G32B32A32_FLOAT` views (raw `R32_TYPELESS` ones when `typed` is false).
+    fn run_two_views_with(
+        host: &Host,
+        shader: &HostShader,
+        records: &[[u32; 2]],
+        seed: Option<[u32; 4]>,
+        typed: bool,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
@@ -2031,7 +2172,8 @@ mod gpu {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
-            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let state = if seed.is_some() { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_COMMON };
+            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, state);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -2055,13 +2197,14 @@ mod gpu {
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             for k in 0..2u64 {
                 let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    Format: if typed { DXGI_FORMAT_R32G32B32A32_FLOAT } else { DXGI_FORMAT_R32_TYPELESS },
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_UAV {
-                            FirstElement: 64 * k,
-                            NumElements: 64,
-                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            // (elements for a typed view: 16 of 16 bytes each half)
+                            FirstElement: if typed { 16 * k } else { 64 * k },
+                            NumElements: if typed { 16 } else { 64 },
+                            Flags: if typed { D3D12_BUFFER_UAV_FLAGS(0) } else { D3D12_BUFFER_UAV_FLAG_RAW },
                             ..Default::default()
                         },
                     },
@@ -2069,13 +2212,36 @@ mod gpu {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k as usize * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
-            // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
+            // the table's list: a place's record is the view's slot then the
+            // place's metadata word (`draw::RECORD`), so the descriptor at
+            // table byte b reads the slot of place b / 32 at dword 2 * (b / 32)
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            p.cast::<u32>().add(1).write(1);
+            for (k, record) in records.iter().enumerate() {
+                for (j, word) in record.iter().enumerate() {
+                    p.cast::<u32>().add(2 * k + j).write(*word);
+                }
+            }
             lists.Unmap(0, None);
+            let mut scratch: Vec<ID3D12Resource> = Vec::new();
+            if let Some(seed) = seed {
+                // The elements the store keeps are read from here: the run's
+                // own values, not the allocator's.
+                let from = buffer(device, 512, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                from.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                for k in 0..32u32 {
+                    for (j, word) in seed.iter().enumerate() {
+                        p.cast::<u32>().add((4 * k + j as u32) as usize).write(*word);
+                    }
+                }
+                from.Unmap(0, None);
+                list.CopyBufferRegion(&target, 0, &from, 0, 512);
+                list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                scratch.push(from);
+            }
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -2089,7 +2255,6 @@ mod gpu {
             views.sort_unstable();
             views.dedup();
             let zero_va = zeros.GetGPUVirtualAddress();
-            let mut scratch = Vec::new();
             for (k, &(slot, kind)) in views.iter().enumerate() {
                 let param = 1 + k as u32;
                 match kind {
@@ -2104,11 +2269,18 @@ mod gpu {
                 }
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
+            let target_va = target.GetGPUVirtualAddress();
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    // (The view's title address, which only code that computes
+                    // with the descriptor's dwords reads: this program does
+                    // not, the translation filling the register for the ones
+                    // that do.)
+                    (RootType::Other(crate::emit::USER_VIEW_ADDRESS), _) => target_va as u32,
+                    (RootType::Other(code), _) if code == crate::emit::USER_VIEW_ADDRESS + 1 => (target_va >> 32) as u32,
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -3403,7 +3575,7 @@ mod gpu {
         );
     }
 
-    /// `v_mul_legacy_f32` gives +0 whenever a factor is ±0, whatever the sign of the
+    /// `v_mul_legacy_f32` gives +0 whenever a factor is ?0, whatever the sign of the
     /// other, with every `SHADEX_HOST_FLOAT` bit: a plain product would give -0 for a
     /// negative factor times +0, or a positive one times -0, which a later reciprocal,
     /// `sign` or `< 0` tells apart.
@@ -3765,6 +3937,9 @@ mod gpu {
         //    - A raw SRV list word past the heap reads the null view (slot 15 a null SRV
         //      while `null_srv_at_limit` is set, else a null UAV)
         let null_srv_at_limit = std::cell::Cell::new(false);
+        // The list's records: each place's slot, then its metadata word
+        // (`draw::RECORD`; 0 here, no place of these tests is typed).
+        let records = |words: &[u32]| -> Vec<u32> { words.iter().flat_map(|&w| [w, 0]).collect() };
         let run_p3c1 = |host: &Host,
                         shader: &HostShader,
                         t252_words: &[u32],
@@ -4023,7 +4198,7 @@ mod gpu {
                 (12, 0x4444_000C),
             ] {
                 let word = ((shift >> 2) << 28) | 0;
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[word, 1]), &poison_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} pure shift {shift}: {e}"));
                 assert_eq!(out[0], want, "{label}: pure-table shift={shift} mismatch");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on shift={shift}");
@@ -4032,7 +4207,7 @@ mod gpu {
             let (out, sentinel) = run_p3c1(
                 &host,
                 &pure_shader,
-                &[super::super::BYTES_IN_HEAP | 1, 1],
+                &records(&[super::super::BYTES_IN_HEAP | 1, 1]),
                 &poison_t253,
                 0,
                 0,
@@ -4042,7 +4217,7 @@ mod gpu {
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
             // Pure-table raw UAV packed shift = 8 (writes byte 8 -> out[2], leaves out[0] == 0).
-            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (2 << 28) | 1], &poison_t253, 0, 0)
+            let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[0, (2 << 28) | 1]), &poison_t253, 0, 0)
                 .unwrap_or_else(|e| panic!("{label} raw UAV shift=8: {e}"));
             assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
             assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8 (out[2])");
@@ -4054,7 +4229,7 @@ mod gpu {
             let (out, sentinel) = run_p3c1(
                 &host,
                 &pure_shader,
-                &[0, super::super::CONSTANTS_IN_HEAP | 2],
+                &records(&[0, super::super::CONSTANTS_IN_HEAP | 2]),
                 &poison_t253,
                 0,
                 0,
@@ -4071,7 +4246,7 @@ mod gpu {
             let (out_tbl, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &[(1 << 28) | 0, 1],
+                &records(&[(1 << 28) | 0, 1]),
                 &mixed_t253,
                 1,      // s0 != 0 -> Table arm (slot 0 with packed shift 4 stripped by 0xCFFF_FFFF -> t253[0] = 4)
                 3 * 32, // ResourceHeap slot 3
@@ -4082,7 +4257,7 @@ mod gpu {
             let (out_heap, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &[(1 << 28) | 0, 1],
+                &records(&[(1 << 28) | 0, 1]),
                 &mixed_t253,
                 0,      // s0 == 0 -> ResourceHeap arm (slot 3 -> t253[3] = 8)
                 3 * 32, // ResourceHeap slot 3
@@ -4093,7 +4268,7 @@ mod gpu {
             let (out_inheap, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &[super::super::BYTES_IN_HEAP | 1, 1],
+                &records(&[super::super::BYTES_IN_HEAP | 1, 1]),
                 &mixed_t253,
                 1,      // s0 != 0 -> Table arm with BYTES_IN_HEAP | 1 -> slot 14 byte 16
                 3 * 32,
@@ -4107,7 +4282,7 @@ mod gpu {
             // `src_buf`, so a read of a live slot would not give 0.
             null_srv_at_limit.set(true);
             for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0] {
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[word, 1]), &poison_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} raw SRV word {word:#010x} past the heap: {e}"));
                 assert_eq!(out[0], 0, "{label}: raw SRV word {word:#010x} past the heap must read the null view");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on word {word:#010x}");
@@ -4760,10 +4935,10 @@ mod gpu {
     }
 
     /// Stage 3.3: the wave reductions the console's compiler emits for a
-    /// 64-lane sum, run as two host waves of 32 — the DPP tree over each
+    /// 64-lane sum, run as two host waves of 32 ? the DPP tree over each
     /// row of 16 (`row_xmask` 1, 2, 4, 8), `v_permlanex16` to join the two
     /// rows of a half, and `v_readlane` of lanes 0 and 32 added in the
-    /// scalar to join the halves — with the lanes outside EXEC held at the
+    /// scalar to join the halves ? with the lanes outside EXEC held at the
     /// identity by `v_cndmask`.
     ///
     /// `guard` decides which lanes run: the lanes from `s0` up, the lanes
@@ -4778,8 +4953,8 @@ mod gpu {
     ///
     /// The guard compares the lane's raw index (`v1`), and the section
     /// reduces the lane's number in its own kind (`v6`). Handing the raw
-    /// integer index to `v_add_f32` adds the bit patterns of 1..64 —
-    /// subnormals — and every sum of them is 0, which reads exactly like a
+    /// integer index to `v_add_f32` adds the bit patterns of 1..64 ?
+    /// subnormals ? and every sum of them is 0, which reads exactly like a
     /// reducers that loses its lanes; that is what this reproduction did
     /// before the two registers were told apart.
     #[test]
@@ -5168,7 +5343,7 @@ mod gpu {
 
     /// Every lane of the group writes the same byte of one LDS dword: 0xF0
     /// from the lanes whose number is even and 0x0F from the odd ones, so the
-    /// byte ends one of the two and never their union (0xFF) — the console's
+    /// byte ends one of the two and never their union (0xFF) ? the console's
     /// byte enables leave one lane's value. Clearing the bits (`atomicAnd`)
     /// and then setting them (`atomicOr`) could interleave two lanes and
     /// leave the union; a compare-exchange loop
@@ -5239,7 +5414,7 @@ mod gpu {
     /// Lanes writing different bytes of one dword keep the bytes they did
     /// not write (the compare-exchange loop's kept bits): the even lanes
     /// write 0x11 to byte 0 and the odd ones 0x22 to byte 1 of a dword that
-    /// starts 0x1234_5600, so it ends 0x1234_2211 — under 32 lanes (and 64,
+    /// starts 0x1234_5600, so it ends 0x1234_2211 ? under 32 lanes (and 64,
     /// split) writing at once.
     #[test]
     fn lds_byte_writes_of_different_bytes_of_a_dword_all_land() {
@@ -5339,8 +5514,8 @@ mod gpu {
         assert_eq!(run_lds_with(&program(4), 64, 64, false, false, &cases), [0], "past the end");
     }
 
-    /// Many lanes writing dwords past the declaration at once — each its own,
-    /// from a console wave of 64 split into two host waves of 32 — drop, and
+    /// Many lanes writing dwords past the declaration at once ? each its own,
+    /// from a console wave of 64 split into two host waves of 32 ? drop, and
     /// the dword the program writes in bounds beside them lands: the writes
     /// are aimed at the one dword ShadeX keeps past the program's LDS
     /// ([`lower::lds_sink_dwords`]), which no lane's value may reach.
@@ -5450,7 +5625,7 @@ mod gpu {
     /// ([`lower::MAX_MESH_LDS_DWORDS`]): the host's 32 KiB is not the limit,
     /// but it fills 28 of it, so a write past the declaration keeps its
     /// bounds guard and no dword is reserved for a write sink
-    /// ([`lower::lds_sink_dwords`]) — a translation that asked for one would
+    /// ([`lower::lds_sink_dwords`]) ? a translation that asked for one would
     /// be past the host's. One dword more does not fit the host, and is
     /// refused.
     #[test]

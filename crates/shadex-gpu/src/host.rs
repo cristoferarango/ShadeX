@@ -13594,12 +13594,14 @@ impl HostList {
     }
 
     /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
-    /// zero; the shader reads a dword at the list's byte offset.
+    /// zero; the shader reads a dword at the list's byte offset. A list's
+    /// records are two dwords a place ([`crate::draw`] `RECORD`), so what it
+    /// takes starts on 8 bytes: a record never straddles two lists.
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
         if words == 0 {
             return None;
         }
-        let (place, _, data) = self.scratch_at::<4>((words as u64).checked_mul(4)?, true)?;
+        let (place, _, data) = self.scratch_at::<8>((words as u64).checked_mul(4)?, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, data.cast()))
     }
