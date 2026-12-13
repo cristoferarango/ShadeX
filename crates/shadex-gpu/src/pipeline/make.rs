@@ -1769,14 +1769,18 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
-    let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
-            spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
+            // Charged what it took, not only what it was allowed: a pipeline
+            // made here can outlast `left` by the driver's whole compile, and
+            // the frame's later waits then find the budget spent instead of
+            // stacking a second wait beside it (the frame is held once, not
+            // twice).
+            spent.frame_spent = spent.frame_spent.saturating_sub(left).saturating_add(whole);
         }
         if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = (*banked + (left - waited)).min(LASTING_BANK);
+            *banked = (*banked + left).saturating_sub(whole).min(LASTING_BANK);
         }
     }
     let kept = p.made.get().is_some();
@@ -1784,13 +1788,13 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     ONCE.call_once(|| {
         tracing::debug!(
             frame,
-            ms = waited.as_millis() as u64,
+            ms = whole.as_millis() as u64,
             kept,
             "pipeline: a draw or dispatch whose loss would last waited for it past the frame's budget (the first)"
         );
     });
     KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
-    KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    KEPT_MS.fetch_add(whole.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
@@ -2533,20 +2537,44 @@ fn run_with_frame_budget(
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = shadex_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
-        // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        // A graphics pipeline is compiled on this thread only when no worker
+        // is free to take it: a worker's compile runs beside the title's own
+        // threads and the other workers, while one on the title's thread holds
+        // the whole frame for as long as the driver takes (0.45 s at the 90th
+        // percentile, up to 2.7 s in one run), past the budget entirely.
+        // Queued ahead for the workers instead, the wait ends the moment one
+        // has made it, and other pipelines keep being made meanwhile.
+        if !p.computes() && workers_busy() && claim(p) {
+            let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
             make_here(p);
         } else {
+            // A pipeline a worker has taken has nothing to bump; one still
+            // queued goes ahead of the queued ones, for this frame's draw.
+            bump(p);
+            let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
             until_made(p, left);
         }
     });
+}
+
+/// Whether every worker is making a pipeline now. `false` where none were
+/// started ([`start`] then makes the pipeline synchronously, on the thread
+/// that asks), so that path is unchanged.
+fn workers_busy() -> bool {
+    busy_with_workers(WORKERS.load(Ordering::Relaxed), BUSY.load(Ordering::Relaxed))
+}
+
+/// [`workers_busy`]'s decision from the counts, for its test: no worker
+/// started (`workers` 0) is not "busy" (the pipeline is made synchronously on
+/// the thread that asks), and neither is one free.
+fn busy_with_workers(workers: u64, busy: u64) -> bool {
+    workers > 0 && busy >= workers
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
@@ -4123,6 +4151,22 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    /// A graphics pipeline is compiled on the title's thread only when no
+    /// worker is free: with one free it is queued ahead for it, so the frame
+    /// is not held for the driver's compile.
+    #[test]
+    fn a_free_worker_is_preferred_to_a_compile_on_the_titles_thread() {
+        // no worker started: made on the thread that asks (start's own path)
+        assert!(!busy_with_workers(0, 0));
+        assert!(!busy_with_workers(0, 3));
+        // one worker free (fewer busy than started)
+        assert!(!busy_with_workers(4, 3));
+        assert!(!busy_with_workers(4, 0));
+        // every worker busy
+        assert!(busy_with_workers(4, 4));
+        assert!(busy_with_workers(1, 1));
     }
 
     #[test]

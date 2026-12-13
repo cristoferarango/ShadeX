@@ -146,7 +146,35 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     }
 }
 
+/// The host's thread-group shared memory for a stage, in dwords: 28 KiB for a
+/// mesh stage, 32 KiB for any other.
+pub(super) fn lds_limit(mesh: bool) -> u32 {
+    if mesh { MAX_MESH_LDS_DWORDS } else { MAX_LDS_DWORDS }
+}
+
+/// Whether a program's LDS (the console's own plus whatever a split console
+/// wave exchanges through) fits the host's group memory. The console's limit is
+/// the same as the host's for every stage but mesh, so this refuses only what
+/// the console program did not ask for and the lowering added.
+pub(super) fn lds_fits(dwords: u32, mesh: bool) -> bool {
+    dwords <= lds_limit(mesh)
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
+
+/// The host's thread-group shared memory: 32 KiB, in dwords, for every stage
+/// but a mesh one ([`MAX_MESH_LDS_DWORDS`]). A console group may declare all
+/// of it, and the dwords a split console wave exchanges with itself are added
+/// past it ([`Lower::new`]), so a program that fits the console need not fit
+/// the host.
+pub(super) const MAX_LDS_DWORDS: u32 = 32 * 1024 / 4;
+/// The mesh stage's: 28 KiB, in dwords.
+pub(super) const MAX_MESH_LDS_DWORDS: u32 = 28 * 1024 / 4;
+/// What the host's group memory refuses (`ShaderError::Unsupported`): a program
+/// whose LDS, and the exchange dwords a split console wave adds to it, no
+/// longer fit. Named so [`super::emit_forms`] tries a form that needs no
+/// exchange rather than emitting a pipeline the driver refuses.
+pub(super) const LDS_PAST_HOST: &str = "thread group memory past the host's limit";
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
@@ -3014,7 +3042,6 @@ fn find_mesh_alloc(
         && check_uniform_src(prims, &mut memo)
         && oob.is_none_or(|b| bool_is_group_uniform(&ctx, b, &mut memo, 256).0);
     // D3D12 mesh shader group-shared memory limit is 28 KiB (7,168 dwords).
-    const MAX_MESH_LDS_DWORDS: u32 = 28 * 1024 / 4;
     let lds_slot = if is_uniform {
         None
     } else if alloc_before_inst.is_none()
@@ -6038,6 +6065,20 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        // The host's group memory, checked before anything is emitted: a
+        // console group may declare all 32 KiB (28 for a mesh stage) and the
+        // dwords a split console wave exchanges with itself are added past it
+        // (`Lower::new`), so a program that fits the console need not fit the
+        // host. Emitted anyway, the pipeline is refused (E_INVALIDARG) and
+        // every draw or dispatch with it is dropped with one line to say so;
+        // refused here instead, `super::emit_forms` tries the forms that need
+        // no exchange, and the refusal is reported like any other.
+        if !lds_fits(self.s.lds_dwords, self.s.mesh.is_some()) {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: LDS_PAST_HOST,
+            }));
+        }
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -20024,7 +20065,9 @@ pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
 
 #[cfg(test)]
 mod walked_tests {
-    use super::{MAX_KNOWN, Walked};
+    use super::{
+        MAX_KNOWN, MAX_LDS_DWORDS, MAX_MESH_LDS_DWORDS, Walked, lds_fits, lds_limit,
+    };
     use crate::ir::Value;
     use std::collections::HashMap;
 
@@ -20084,5 +20127,31 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+
+    /// The host's group memory is 32 KiB (8,192 dwords) for a compute program
+    /// and 28 KiB (7,168) for a mesh one; a console program may declare all of
+    /// it, so the check has to allow exactly the limit and refuse one more.
+    #[test]
+    fn lds_limit_is_exact() {
+        assert_eq!(MAX_LDS_DWORDS, 8192, "32 KiB in dwords");
+        assert_eq!(MAX_MESH_LDS_DWORDS, 7168, "28 KiB in dwords");
+        assert_eq!(lds_limit(false), 8192);
+        assert_eq!(lds_limit(true), 7168);
+        // exactly the limit fits, one dword more does not — for both stages
+        assert!(lds_fits(8192, false));
+        assert!(!lds_fits(8193, false));
+        assert!(lds_fits(7168, true));
+        assert!(!lds_fits(7169, true));
+        // an exchange slot of 2 dwords (the smallest a split console wave adds)
+        // is what pushes a program that declared all 32 KiB over it
+        assert!(!lds_fits(8192 + 2, false));
+        assert!(lds_fits(8192 - 2, false));
+        // a declared size short of the mesh limit still fits after the same slot
+        assert!(lds_fits(7168 - 2, true));
+        assert!(!lds_fits(7168 - 2 + 4, true));
+        // nothing declared
+        assert!(lds_fits(0, false));
+        assert!(lds_fits(0, true));
     }
 }

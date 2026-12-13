@@ -43,6 +43,12 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
+    /// A pass of [`drain_held`] is sending what it took off the front of
+    /// `held` now: the pass lets `held` go across a submission, which can
+    /// wait for the card. Read by [`submit_cut`] under `held`, so the
+    /// title's lists are given to the queue instead of running at once and
+    /// keep their order behind the one being sent.
+    sending: AtomicBool,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -326,13 +332,21 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
+    // What can run at once: nothing held, and no pass of [`drain_held`]
+    // sending this queue's held submission now (it lets the queue's lock go
+    // across a submission that may wait for the card; running these at once
+    // would put them ahead of it).
+    let first = {
+        let q = queue(this);
+        let held = lock(&q.held);
+        if held.is_empty() && !q.sending.load(Ordering::Acquire) {
+            lists
+                .iter()
+                .position(|&l| crate::list::cut_list(l))
+                .unwrap_or(lists.len())
+        } else {
+            0
+        }
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
@@ -420,6 +434,18 @@ fn drain_held(all: bool) {
     drain_held_with(all, emit_pix_op);
 }
 
+/// Clears a queue's [`Queue::sending`] when the pass that set it leaves the
+/// scope, its unwind included: a panic in the submission must not leave the
+/// title's lists being queued for ever (they still run, in order, just not at
+/// once).
+struct Sending<'a>(&'a Queue);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.sending.store(false, Ordering::Release);
+    }
+}
+
 fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -503,13 +529,28 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
+                        // The queue's own lock guards what it holds, not the
+                        // host: it is let go across the submission, which can
+                        // wait for the card (a flight's settle has taken
+                        // hundreds of milliseconds). `RELEASING`, held for the
+                        // whole pass, keeps a second pass from sending what is
+                        // behind this one first and keeps the queue alive; a
+                        // submission given to the queue meanwhile is appended
+                        // behind what is left here, which keeps its order, and
+                        // `sending` sends the title's own lists the same way
+                        // instead of running them ahead of this one.
+                        // SAFETY: a live queue, as above.
+                        let queue_ref = unsafe { &*(q as *const Queue) };
+                        queue_ref.sending.store(true, Ordering::Release);
+                        let _sending = Sending(queue_ref);
+                        drop(held);
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            let kind = queue_ref.kind;
                             host.execute_late(lists, order, crate::queues::for_kind(kind), after);
                         } else {
                             let _ = after;
@@ -529,6 +570,10 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
+                        // SAFETY: a live queue: `RELEASING` is held for the
+                        // whole pass, which is what [`release`] needs to free
+                        // one, and no other pass runs beside this one.
+                        held = lock(&queue_ref.held);
                         if all {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -723,6 +768,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        sending: AtomicBool::new(false),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
     });
@@ -1553,6 +1599,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            sending: AtomicBool::new(false),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1561,6 +1608,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            sending: AtomicBool::new(false),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1638,6 +1686,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            sending: AtomicBool::new(false),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1646,6 +1695,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            sending: AtomicBool::new(false),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1764,6 +1814,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            sending: AtomicBool::new(false),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };

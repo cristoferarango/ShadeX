@@ -1890,6 +1890,25 @@ pub(crate) fn retired_waiting() -> usize {
     retired + release + pending
 }
 
+/// The bytes of the resources [`retired_waiting`] counts, plus the batches
+/// [`REAPER_BYTES`] covers: what is freed once the submissions naming it
+/// have finished. Of the process's commit, this is the part that is neither
+/// live nor leaked but waiting, so a memory line reads it beside them.
+pub(crate) fn pending_release_bytes() -> u64 {
+    let queued = |entries: &[ReleaseEntry]| entries.iter().map(|&(_, bytes, _)| bytes as u64).sum::<u64>();
+    let mut total = REAPER_BYTES.load(Ordering::Relaxed) as u64;
+    // Not waited on: the watch reads this once a minute, and a busy pass
+    // that holds one of these is making the very progress the figure can
+    // do without (it is said again next minute).
+    if let Ok(release) = RETIRED_RELEASE.try_lock() {
+        total += queued(&release);
+    }
+    if let Ok(win) = SUBMIT_WINDOW.try_lock() {
+        total += queued(&win.pending_release);
+    }
+    total
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline creations and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with

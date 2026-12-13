@@ -435,11 +435,40 @@ fn figures() -> Vec<Figure> {
     // holds before it writes: the two costs beside the count, so the count is
     // not read as bytes.
     let kept = crate::pipeline::kept();
-    // Containers and their host code together: of the four, two count entries
-    // and two count bytes.
-    let shaders = kept[1].saturating_add(kept[3]);
-    if shaders > 0 {
-        out.push(Figure::bytes("kept shader containers and host code", shaders));
+    // Containers and their host code apart: of the four, two count entries
+    // and two count bytes. The containers are the console programs as given;
+    // the code is what the translator made of them, which the driver also
+    // keeps its own compiled form of (the card's own in use, above).
+    if kept[1] > 0 {
+        out.push(Figure::bytes("kept shader containers", kept[1]));
+    }
+    if kept[3] > 0 {
+        out.push(Figure::bytes("kept translated shader code", kept[3]));
+    }
+    // Of the process's commit, what is neither live nor leaked but waiting
+    // for the submissions that name it to finish: the bound of what a trim
+    // of the layer's own could give back now.
+    let pending_release = crate::host::pending_release_bytes();
+    if pending_release > 0 {
+        out.push(Figure::bytes("resources pending release", pending_release));
+    }
+    // The layer's own pools by the kind a memory line asks about, so the
+    // figure is read against the card's own in use above and not guessed
+    // from it: placed textures, texture objects, then what is only staged
+    // through the CPU.
+    let pool = |p: crate::hostmem::Pool| a.pools[p as usize].iter().sum::<u64>();
+    let placed = pool(crate::hostmem::Pool::Streamed);
+    if placed > 0 {
+        out.push(Figure::bytes("textures placed in the title's memory", placed));
+    }
+    let objects = pool(crate::hostmem::Pool::Textures);
+    if objects > 0 {
+        out.push(Figure::bytes("texture objects and their twins", objects));
+    }
+    let temporary =
+        pool(crate::hostmem::Pool::Upload).saturating_add(pool(crate::hostmem::Pool::ReadBack));
+    if temporary > 0 {
+        out.push(Figure::bytes("temporary memory (upload, read-back)", temporary));
     }
     if crate::pipeline::blobs::queued_writes() > 0 {
         out.push(Figure::count(
