@@ -105,13 +105,25 @@ $engineSizes = @(
     @{ W = 1664; H = 936;  Text = '1664x936'  },
     @{ W = 1280; H = 720;  Text = '1280x720'  }
 )
-$scaleChoices = @(
+$autoScales = @(
     @{ Text = 'ultra quality';     Value = 0.77 },
     @{ Text = 'quality';           Value = 2.0 / 3.0 },
     @{ Text = 'balanced';          Value = 0.58 },
     @{ Text = 'performance';       Value = 0.5 },
     @{ Text = 'ultra performance'; Value = 1.0 / 3.0 }
 )
+# La busqueda automatica nunca elige native: renderizar a tamano completo no
+# es "buscar un render de clase 1440p". Native solo se pide a mano.
+$scaleChoices = @(@{ Text = 'native'; Value = 1.0 }) + $autoScales
+# Lo que reescala y lo que genera fotogramas: los nombres que entiende el
+# motor (shadex-game settings.rs), para no inventarse ninguno.
+$upscalerChoices = @('auto', 'dlss', 'fsr', 'dittosr', 'off')
+$fgChoices       = @('auto', 'off', '2x', '3x', '4x', '5x', '6x')
+$fgKindChoices   = @('auto', 'dlss', 'fsr', 'mvfg', 'ditto')
+$reflexChoices   = @('auto', 'on', 'boost', 'off')
+$sharpChoices    = @('auto', 'off', '0.2', '0.4', '0.6', '0.8', '1')
+$hdrChoices      = @('auto', 'on', 'off')
+$texChoices      = @('auto', 'full', '1 level down', '2 levels down')
 
 function Select-OutputSize($monitor) {
     if (-not $monitor) { return $engineSizes[5] }
@@ -130,12 +142,12 @@ function Select-OutputSize($monitor) {
 function Select-Scale($out) {
     $low, $high = 2.2e6, 3.8e6
     $picked = $null
-    foreach ($s in $scaleChoices) {
+    foreach ($s in $autoScales) {
         if ((($out.W * $s.Value) * ($out.H * $s.Value)) -ge $low) { $picked = $s; break }
     }
-    if (-not $picked) { $picked = $scaleChoices[-1] }
+    if (-not $picked) { $picked = $autoScales[-1] }
     $fits = $null
-    foreach ($s in $scaleChoices) {
+    foreach ($s in $autoScales) {
         if ((($out.W * $s.Value) * ($out.H * $s.Value)) -le $high) { $fits = $s; break }
     }
     if ($fits) { $picked = $fits }
@@ -211,7 +223,10 @@ function Read-Options {
     $o = @{
         frame_rate = '30'; stream_budget = 'default'; card_budget = 'default'
         cores = 'free'; monitor = 'auto'; upscaler_mode = 'auto'; console = 'series-x'
+        upscaler = 'auto'; frame_generation = 'auto'; frame_generator = 'auto'
+        reflex = 'auto'; sharpening = 'auto'; hdr = 'auto'; texture_detail = 'auto'
     }
+    $extra = New-Object System.Collections.ArrayList
     if (Test-Path -LiteralPath $optFile) {
         foreach ($line in Get-Content -LiteralPath $optFile) {
             $t = ($line -replace '[;#].*$', '').Trim()
@@ -221,13 +236,20 @@ function Read-Options {
             $k = $kv[0].Trim().ToLowerInvariant()
             $v = $kv[1].Trim().ToLowerInvariant()
             if ($o.ContainsKey($k)) { $o[$k] = $v }
+            else { [void]$extra.Add("$k = $v") }
         }
     }
+    # Claves que el lanzador no conoce (puestas a mano): se conservan tal cual.
+    $o['_extra'] = @($extra)
     return $o
 }
 
 function Write-Options($o) {
     $console = if ($o.console -eq 'series-s') { 'Series S - 10 GB' } else { 'Series X - 12 GB' }
+    $extraText = ''
+    if ($o.ContainsKey('_extra') -and @($o['_extra']).Count -gt 0) {
+        $extraText = "`r`n; Otras claves tal como estaban.`r`n" + (@($o['_extra']) -join "`r`n")
+    }
     $text = @"
 ; ShadeX $console. Cap 30.
 ; Escrito por el lanzador visual (tambien se puede editar a mano).
@@ -246,11 +268,36 @@ cores = $($o.cores)
 monitor = $($o.monitor)
 
 ; Escala del upscaler: auto busca un render de clase 1440p sin pasarse.
-; A mano: ultra quality, quality, balanced, performance, ultra performance.
+; A mano: native, ultra quality, quality, balanced, performance, ultra performance.
 upscaler_mode = $($o.upscaler_mode)
+
+; Que reescala la imagen (deja que la GPU lo haga mejor que el titulo):
+; auto = DLSS si la tarjeta lo tiene, si no FSR. A mano: off, dlss, fsr, dittosr.
+upscaler = $($o.upscaler)
+
+; Fotogramas generados entre los del titulo: auto = como el motor (off).
+; A mano: off, 2x, 3x, 4x, 5x, 6x. Necesita DLSS, FSR o DittoSR.
+frame_generation = $($o.frame_generation)
+
+; Quien genera esos fotogramas: auto = DLSS si la tarjeta lo tiene, si no FSR.
+; A mano: dlss, fsr, mvfg, ditto.
+frame_generator = $($o.frame_generator)
+
+; NVIDIA Reflex (menos retraso del mando): auto, off, on, boost.
+reflex = $($o.reflex)
+
+; Nitidez de la imagen reescalada: auto, off, 0.1 ... 1.
+sharpening = $($o.sharpening)
+
+; Salida HDR10: auto, off, on.
+hdr = $($o.hdr)
+
+; Detalle de texturas: auto (completo), full, 1 level down, 2 levels down.
+texture_detail = $($o.texture_detail)
 
 ; Consola emulada: series-x (12 GB) o series-s (10 GB, menos GPU).
 console = $($o.console)
+$extraText
 "@
     Set-Content -LiteralPath $optFile -Value $text -Encoding utf8
 }
@@ -289,7 +336,7 @@ function Format-Bytes($mb) {
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="SHADEX" Height="880" Width="1240"
+        Title="ShadeX" Height="880" Width="1240"
         WindowStartupLocation="CenterScreen" WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="CanResizeWithGrip" MinWidth="960" MinHeight="620"
         FontFamily="Segoe UI" UseLayoutRounding="True">
@@ -557,7 +604,7 @@ function Format-Bytes($mb) {
                         BorderThickness="1" CornerRadius="6" Margin="0,4,0,0" Padding="4"
                         MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
                         MaxHeight="280">
-                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <ScrollViewer VerticalScrollBarVisibility="Hidden">
                     <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
                   </ScrollViewer>
                 </Border>
@@ -648,7 +695,7 @@ function Format-Bytes($mb) {
 
       <!-- barra de titulo: solo arrastre y botones de ventana -->
       <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent">
-        <TextBlock Text="SHADEX" Foreground="{StaticResource FgMuted}" FontSize="11" FontWeight="Bold"
+        <TextBlock Text="ShadeX" Foreground="{StaticResource FgMuted}" FontSize="11" FontWeight="Bold"
                    VerticalAlignment="Center" Margin="16,0,0,0"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
           <Button x:Name="MinButton" Content="&#x2013;" Style="{StaticResource WinButton}"/>
@@ -671,7 +718,7 @@ function Format-Bytes($mb) {
           </Grid.RowDefinitions>
 
           <StackPanel Grid.Row="0" Margin="10,4,10,26">
-            <TextBlock x:Name="Wordmark" Text="SHADEX" Style="{StaticResource Wordmark}"/>
+            <TextBlock x:Name="Wordmark" Text="ShadeX" Style="{StaticResource Wordmark}"/>
             <TextBlock x:Name="WordmarkBy" Text="Series X | S" Foreground="{StaticResource FgMuted}"
                        FontSize="12" FontWeight="SemiBold" Margin="2,7,0,0"/>
           </StackPanel>
@@ -753,11 +800,17 @@ function Format-Bytes($mb) {
 
               <!-- PLAY -->
               <Grid x:Name="PanePlay">
-                <Grid.RowDefinitions>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="*"/>
-                  <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
+                <!-- un solo scroll para toda la pantalla, y sin barra visible -->
+                <ScrollViewer x:Name="PlayScroll" VerticalScrollBarVisibility="Hidden"
+                              HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly">
+                  <Grid>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
                 <Border Grid.Row="0" Style="{StaticResource Card}" Margin="0,0,0,14">
                   <Grid>
@@ -781,43 +834,53 @@ function Format-Bytes($mb) {
                   </Grid>
                 </Border>
 
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <!-- biblioteca: tarjetas de portada, siempre completas y sin scroll propio -->
+                <Border x:Name="GameRow" Grid.Row="1" Style="{StaticResource Card}">
+                  <Grid>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,0,0,14">
+                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Elige el juego" FontSize="15" FontWeight="Bold"/>
+                        <TextBlock x:Name="CarouselIndex" Text="" Style="{StaticResource Whisper}"
+                                   VerticalAlignment="Center" Margin="10,0,0,0"/>
+                      </StackPanel>
+                      <Button x:Name="AllSettingsButton" Content="Todos los ajustes" Style="{StaticResource Ghost}"
+                              HorizontalAlignment="Right" Height="26" FontSize="12.5" Foreground="#7FB2FF"/>
+                    </Grid>
+                    <WrapPanel x:Name="GameCards" Grid.Row="1" VerticalAlignment="Top"
+                               HorizontalAlignment="Left"/>
+                  </Grid>
+                </Border>
+                <!-- ajustes rapidos: fijos en la base, no al centro -->
+                <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,12,0,0">
                   <StackPanel>
-                    <!-- biblioteca: tarjetas de portada, se pulsa una y se juega -->
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
-                      <StackPanel>
-                        <Grid Margin="0,0,0,14">
-                          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="Elige el juego" FontSize="15" FontWeight="Bold"/>
-                            <TextBlock x:Name="CarouselIndex" Text="" Style="{StaticResource Whisper}"
-                                       VerticalAlignment="Center" Margin="10,0,0,0"/>
-                          </StackPanel>
-                          <Button x:Name="AllSettingsButton" Content="Todos los ajustes" Style="{StaticResource Ghost}"
-                                  HorizontalAlignment="Right" Height="26" FontSize="12.5" Foreground="#7FB2FF"/>
-                        </Grid>
-                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-                          <StackPanel x:Name="GameCards" Orientation="Horizontal"/>
-                        </ScrollViewer>
-                      </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource Card}">
-                      <StackPanel>
-                        <Grid Margin="0,0,0,12">
-                          <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold"/>
-                          <TextBlock Text="Pulsa una tarjeta para cambiarla" Style="{StaticResource Whisper}"
-                                     HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                        </Grid>
-                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-                          <StackPanel x:Name="QuickCards" Orientation="Horizontal"/>
-                        </ScrollViewer>
-                      </StackPanel>
-                    </Border>
+                    <Grid Margin="0,0,0,12">
+                      <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold"/>
+                      <TextBlock Text="Pulsa una tarjeta para cambiarla" Style="{StaticResource Whisper}"
+                                 HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                    <UniformGrid x:Name="QuickCards" Columns="6"/>
                   </StackPanel>
-                </ScrollViewer>
+                </Border>
 
-                <Border Grid.Row="2" Background="Transparent" BorderThickness="0,1,0,0"
-                        BorderBrush="{StaticResource Border}" Padding="0,14,0,0" Margin="0,14,0,0">
+                <!-- imagen: DLSS, generacion de fotogramas, Reflex, HDR -->
+                <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,10,0,0">
+                  <StackPanel>
+                    <Grid Margin="0,0,0,12">
+                      <TextBlock Text="Imagen" FontSize="15" FontWeight="Bold"/>
+                      <TextBlock Text="Se guarda al instante; se aplica al siguiente arranque"
+                                 Style="{StaticResource Whisper}"
+                                 HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                    <UniformGrid x:Name="ImageCards" Columns="6"/>
+                  </StackPanel>
+                </Border>
+
+                <Border Grid.Row="4" Background="Transparent" BorderThickness="0,1,0,0"
+                        BorderBrush="{StaticResource Border}" Padding="0,12,0,0" Margin="0,10,0,0">
                   <StackPanel Orientation="Horizontal">
                     <TextBlock x:Name="FactGpu" Text="GPU" Style="{StaticResource Fact}" VerticalAlignment="Center"/>
                     <TextBlock Text="   &#xB7;   " Foreground="{StaticResource FgSubtle}" VerticalAlignment="Center"/>
@@ -826,6 +889,8 @@ function Format-Bytes($mb) {
                     <TextBlock x:Name="FactScreen" Text="Pantalla" Style="{StaticResource Fact}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Border>
+                  </Grid>
+                </ScrollViewer>
               </Grid>
 
               <!-- JUEGOS -->
@@ -860,7 +925,7 @@ function Format-Bytes($mb) {
               </Grid>
 
               <!-- PANTALLA -->
-              <ScrollViewer x:Name="PaneScreen" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+              <ScrollViewer x:Name="PaneScreen" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden">
                 <StackPanel>
                   <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                     <StackPanel>
@@ -929,7 +994,7 @@ function Format-Bytes($mb) {
               </ScrollViewer>
 
               <!-- AJUSTES -->
-              <ScrollViewer x:Name="PaneSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+              <ScrollViewer x:Name="PaneSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden">
                 <StackPanel>
                   <Border Style="{StaticResource Card}" Margin="0,0,0,12">
                     <StackPanel>
@@ -989,7 +1054,7 @@ function Format-Bytes($mb) {
                         BorderThickness="1" Padding="4">
                   <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
                            Foreground="{StaticResource FgMuted}" FontFamily="Consolas" FontSize="11.5"
-                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                           VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Auto"
                            TextWrapping="NoWrap" AcceptsReturn="True"/>
                 </Border>
               </Grid>
@@ -1077,6 +1142,9 @@ $versionSub  = & $el 'VersionSub'
 $carIndex    = & $el 'CarouselIndex'
 $gameCards   = & $el 'GameCards'
 $quickCards  = & $el 'QuickCards'
+$imageCards  = & $el 'ImageCards'
+$gameRow     = & $el 'GameRow'
+$playScroll  = & $el 'PlayScroll'
 
 $buildTxt = Join-Path $here 'BUILD.txt'
 if (Test-Path -LiteralPath $buildTxt) {
@@ -1107,16 +1175,38 @@ Update-Console
 # Trazos simples sobre una rejilla de 24x24. Se dibujan, no son fuentes:
 # asi no hay riesgo de que un glifo salga como un cuadro en otro Windows.
 $script:cardIcons = @{
-    monitor = 'M3,5 H21 V16 H3 Z M9,20 H15 M12,16 V20'
-    output  = 'M3,5 H11 V19 H3 Z M14,12 H21 M18,9 L21,12 L18,15'
-    render  = 'M7,7 H17 V17 H7 Z M10,4 V7 M14,4 V7 M10,17 V20 M14,17 V20 M4,10 H7 M4,14 H7 M17,10 H20 M17,14 H20'
-    light   = 'M12,9 A3,3 0 1 0 12,15 A3,3 0 1 0 12,9 M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.5,5.5 L7,7 M17,17 L18.5,18.5 M18.5,5.5 L17,7 M7,17 L5.5,18.5'
-    gauge   = 'M4,18 A8,8 0 0 1 20,18 M12,18 L16.5,10.5 M12,18 A1,1 0 1 0 12.01,18'
-    limit   = 'M7,11 H17 V20 H7 Z M9.5,11 V8.5 A2.5,2.5 0 0 1 14.5,8.5 V11'
-    cores   = 'M5,5 H19 V19 H5 Z M5,9.6 H19 M5,14.3 H19 M9.6,5 V19 M14.3,5 V19'
+    # pantalla: marco con peana
+    monitor = 'M3,4.5 H21 V16 H3 Z M12,16 V20 M8.5,20 H15.5'
+    # salida: pantalla con la senal saliendo a la derecha
+    output  = 'M3,5 H14 V15 H3 Z M16.5,10 H21.5 M19,7.5 L21.5,10 L19,12.5'
+    # render antes del upscaler: marco pequeno dentro de marco grande
+    render  = 'M3.5,3.5 H20.5 V20.5 H3.5 Z M8.5,8.5 H15.5 V15.5 H8.5 Z'
+    # iluminacion: sol con rayos
+    light   = 'M12,8.5 A3.5,3.5 0 1 0 12,15.5 A3.5,3.5 0 1 0 12,8.5 M12,2.5 V5 M12,19 V21.5 M2.5,12 H5 M19,12 H21.5 M5.3,5.3 L7,7 M17,17 L18.7,18.7 M18.7,5.3 L17,7 M7,17 L5.3,18.7'
+    # limite de fotogramas: aguja de velocimetro
+    gauge   = 'M3.5,17.5 A8.5,8.5 0 0 1 20.5,17.5 M12,17.5 L16,10.6 M12,17.5 A1,1 0 1 0 12.01,17.5'
+    # procesadores: chip con patillas
+    cores   = 'M6.5,6.5 H17.5 V17.5 H6.5 Z M9.5,9.5 H14.5 V14.5 H9.5 Z M9.5,6.5 V3.5 M14.5,6.5 V3.5 M9.5,17.5 V20.5 M14.5,17.5 V20.5 M6.5,9.5 H3.5 M6.5,14.5 H3.5 M17.5,9.5 H20.5 M17.5,14.5 H20.5'
+    # DLSS: dos marcos que crecen (render pequeno, imagen grande)
+    upscale = 'M4,4 H11 V11 H4 Z M9,9 H20 V20 H9 Z'
+    # generacion de fotogramas: dos cuadros y uno intermedio punteado
+    ghost   = 'M3,6 H9 V18 H3 Z M15,6 H21 V18 H15 Z M11.3,9 V15 M12.7,9 V15'
+    # Reflex: rayo (retraso corto)
+    bolt    = 'M13.5,3 L6,13.5 H11 L10.5,21 L18,10.5 H13 Z'
+    # HDR: sol partido en claro y oscuro
+    hdr     = 'M12,5.5 A6.5,6.5 0 1 1 11.99,5.5 M12,4 V20'
+    # nitidez: rombo/diamante
+    sharp   = 'M12,3 L21,12 L12,21 L3,12 Z M12,8 L16,12 L12,16 L8,12 Z'
+    # texturas: cuadricula con relleno
+    tex     = 'M4,4 H20 V20 H4 Z M8,8 H12.5 V12.5 H8 Z M14.5,14.5 H18 V18 H14.5 Z'
 }
 
 $script:cardValue = @{}
+$script:choiceState = @{}
+$script:cardGap = 18
+$script:cardCols = 1
+$script:cardWidth = 452
+$script:lastFit = @{ w = 0; h = 0 }
 
 function New-CardIcon([string]$kind) {
     $canvas = New-Object System.Windows.Controls.Canvas
@@ -1138,9 +1228,9 @@ function New-CardIcon([string]$kind) {
 # onClick distinto de nulo la vuelve pulsable (se recorre con cada pulsacion).
 function New-QuickCard([string]$key, [string]$icon, [string]$title, [string]$hint, $onClick) {
     $card = New-Object System.Windows.Controls.Border
-    $card.Width = 152
     $card.Height = 74
     $card.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+    $card.HorizontalAlignment = 'Stretch'
     $card.CornerRadius = New-Object System.Windows.CornerRadius(9)
     $card.Background = $win.FindResource('Surface')
     $card.BorderThickness = New-Object System.Windows.Thickness(1)
@@ -1230,17 +1320,83 @@ function Save-OptionsNow {
 }
 
 function Update-QuickCards {
-    if (-not $script:cardValue -or $script:cardValue.Count -eq 0) { return }
-    $monSel = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
-    $monTxt = if ($monSel -eq 'auto' -and $monitor) { "$($monitor.Width) x $($monitor.Height)" } else { $monSel }
-    if ($script:cardValue.ContainsKey('monitor')) { $script:cardValue['monitor'].Text = $monTxt }
-    if ($script:cardValue.ContainsKey('output'))  { $script:cardValue['output'].Text  = $outSize.Text }
-    if ($script:cardValue.ContainsKey('render'))  { $script:cardValue['render'].Text  = "$($render[0]) x $($render[1])" }
-    if ($script:cardValue.ContainsKey('light'))   { $script:cardValue['light'].Text   = 'RTGI' }
-    if ($script:cardValue.ContainsKey('limit'))   { $script:cardValue['limit'].Text   = "$($fpsBox.SelectedItem) fps" }
-    if ($script:cardValue.ContainsKey('cores')) {
-        $c = switch ($coresBox.SelectedIndex) { 0 { 'Todos' } 1 { 'Rapidos' } 2 { 'Consola' } default { 'Todos' } }
-        $script:cardValue['cores'].Text = $c
+    if ($script:cardValue -and $script:cardValue.Count -gt 0) {
+        $monSel = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
+        $monTxt = if ($monSel -eq 'auto' -and $monitor) { "$($monitor.Width) x $($monitor.Height)" } else { $monSel }
+        if ($script:cardValue.ContainsKey('monitor')) { $script:cardValue['monitor'].Text = $monTxt }
+        if ($script:cardValue.ContainsKey('output'))  { $script:cardValue['output'].Text  = $outSize.Text }
+        # El render sigue a la escala elegida: auto = la calculada del panel.
+        $scaleSel = if ($scaleBox -and $scaleBox.SelectedItem) { [string]$scaleBox.SelectedItem } else { 'auto' }
+        $r = $render
+        if ($scaleSel -ne 'auto') {
+            $pick = $scaleChoices | Where-Object { $_.Text -eq $scaleSel } | Select-Object -First 1
+            if ($pick) { $r = Get-RenderSize $outSize $pick }
+        }
+        if ($script:cardValue.ContainsKey('render'))  { $script:cardValue['render'].Text  = "$($r[0]) x $($r[1])" }
+        if ($script:cardValue.ContainsKey('light'))   { $script:cardValue['light'].Text   = 'RTGI' }
+        if ($script:cardValue.ContainsKey('limit'))   { $script:cardValue['limit'].Text   = "$($fpsBox.SelectedItem) fps" }
+        if ($script:cardValue.ContainsKey('cores')) {
+            $c = switch ($coresBox.SelectedIndex) { 0 { 'Todos' } 1 { 'Rapidos' } 2 { 'Consola' } default { 'Todos' } }
+            $script:cardValue['cores'].Text = $c
+        }
+    }
+}
+
+# Tarjeta de ajuste que recorre una lista de valores del motor. El valor
+# elegido se guarda en options.ini al momento (Save-OptionsNow).
+function New-ChoiceCard([string]$key, [string]$icon, [string]$title, [string[]]$values, [string]$current) {
+    $card = New-QuickCard $key $icon $title 'pulsa para cambiar' $null
+    # la vuelve pulsable
+    $card.BorderBrush = $win.FindResource('Accent')
+    $card.Cursor = 'Hand'
+    [System.Windows.Automation.AutomationProperties]::SetName($card, $title)
+    $val = $script:cardValue[$key]
+    $chip = $card.Child.Children[0]
+    $chip.Background = $win.FindResource('Accent')
+
+    $idx = [array]::IndexOf($values, $current)
+    if ($idx -lt 0) { $idx = 0 }
+    $val.Text = Format-Choice $values[$idx]
+
+    $script:choiceState[$key] = @{ values = $values; index = $idx }
+    $k = $key
+    $card.Add_MouseEnter({ $this.Background = $win.FindResource('SurfaceHover') }.GetNewClosure())
+    $card.Add_MouseLeave({ $this.Background = $win.FindResource('Surface') }.GetNewClosure())
+    $card.Add_MouseLeftButtonUp({
+        $st = $script:choiceState[$k]
+        $st.index = ($st.index + 1) % $st.values.Count
+        $script:cardValue[$k].Text = Format-Choice $st.values[$st.index]
+        Set-OptionValue $k $st.values[$st.index]
+        Save-OptionsNow
+    }.GetNewClosure())
+    return $card
+}
+
+# Como se lee cada valor en la tarjeta (el motor recibe el valor crudo).
+function Format-Choice([string]$v) {
+    switch -regex ($v) {
+        '^auto$'          { return 'Auto' }
+        '^dlss$'          { return 'DLSS' }
+        '^fsr$'           { return 'FSR' }
+        '^dittosr$'       { return 'DittoSR' }
+        '^mvfg$'          { return 'MVFG' }
+        '^ditto$'         { return 'DittoSR' }
+        '^off$'           { return 'Apagado' }
+        '^on$'            { return 'Activado' }
+        '^boost$'         { return 'Boost' }
+        '^native$'        { return 'Nativo' }
+        '^full$'          { return 'Completo' }
+        '^(1|2) levels? down$' { return $v.Replace('level down','nivel menos').Replace('2 levels down','2 niveles menos') }
+        default           { return $v }
+    }
+}
+
+function Set-OptionValue([string]$key, [string]$value) {
+    $options[$key] = $value
+    # La escala vive tambien en el desplegable de Ajustes: se mantienen iguales.
+    if ($key -eq 'upscaler_mode' -and $scaleBox) {
+        if ($value -eq 'auto') { $scaleBox.SelectedItem = 'auto' }
+        elseif ($scaleBox.Items.Contains($value)) { $scaleBox.SelectedItem = $value }
     }
 }
 
@@ -1281,9 +1437,21 @@ $quickCards.Children.Clear()
 [void]$quickCards.Children.Add((New-QuickCard 'output'  'output'  'Salida'  'lo que presenta' $null))
 [void]$quickCards.Children.Add((New-QuickCard 'render'  'render'  'Render'  'antes del upscaler' $null))
 [void]$quickCards.Children.Add((New-QuickCard 'light'   'light'   'Iluminacion' 'ray traced' $null))
-[void]$quickCards.Children.Add((New-QuickCard 'limit'   'limit'   'Limite'  'pulsa para cambiar' { Step-List $fpsBox }))
-[void]$quickCards.Children.Add((New-QuickCard 'cores'   'cores'   'Procesadores' 'pulsa para cambiar' { Step-List $coresBox }))
+[void]$quickCards.Children.Add((New-QuickCard 'limit'   'gauge'   'Limite'  'pulsa para cambiar' { Step-List $fpsBox }))
+[void]$quickCards.Children.Add((New-QuickCard 'cores'   'cores'   'Nucleos' 'pulsa para cambiar' { Step-List $coresBox }))
 Update-QuickCards
+
+# Las de imagen: lo que el motor sabe hacer con DLSS, FSR y fotogramas.
+$imageCards.Children.Clear()
+[void]$imageCards.Children.Add((New-ChoiceCard 'upscaler' 'upscale' 'Upscaler' $upscalerChoices ([string]$options.upscaler)))
+[void]$imageCards.Children.Add((New-ChoiceCard 'upscaler_mode' 'render' 'Escala' $(@('auto') + $scaleChoices.Text) ([string]$options.upscaler_mode)))
+[void]$imageCards.Children.Add((New-ChoiceCard 'frame_generation' 'ghost' 'Fotogramas' $fgChoices ([string]$options.frame_generation)))
+[void]$imageCards.Children.Add((New-ChoiceCard 'frame_generator' 'ghost' 'Generador' $fgKindChoices ([string]$options.frame_generator)))
+[void]$imageCards.Children.Add((New-ChoiceCard 'reflex' 'bolt' 'Reflex' $reflexChoices ([string]$options.reflex)))
+[void]$imageCards.Children.Add((New-ChoiceCard 'hdr' 'hdr' 'HDR10' $hdrChoices ([string]$options.hdr)))
+
+# Deja options.ini completo (con las claves nuevas) sin tocar lo elegido.
+try { Write-Options $options } catch { }
 
 # --------------------------------------------------------------- estado ----
 function Say([string]$text, [string]$kind = 'ok') {
@@ -1312,7 +1480,10 @@ function Show-Pane([string]$id) {
     $pageTitle.Text = $panes[$id].Title
     $pageMeta.Text  = $panes[$id].Meta
     if ($id -eq 'Console') { Update-Log }
-    if ($id -eq 'Play') { Update-Live }
+    if ($id -eq 'Play') {
+        Update-Live
+        if ($playScroll) { $playScroll.ScrollToTop() }
+    }
 }
 
 function Update-GameList {
@@ -1440,7 +1611,7 @@ function Get-ArtBrush([string]$path, [int]$decodeWidth) {
     return $br
 }
 
-function New-GameArt($game, [bool]$selected) {
+function New-GameArt($game, [bool]$selected, [int]$artHeight = 238, [int]$artWidth = 440) {
     $splash = Find-GameImage $game.Path $script:artSplash
     $logo   = Find-GameImage $game.Path $script:artLogo
 
@@ -1453,7 +1624,7 @@ function New-GameArt($game, [bool]$selected) {
 
     if ($splash) {
         $paint = New-Object System.Windows.Controls.Border
-        $brush = Get-ArtBrush $splash 400
+        $brush = Get-ArtBrush $splash 680
         if ($brush) { $paint.Background = $brush }
         $grid.Children.Add($paint) | Out-Null
     }
@@ -1469,13 +1640,16 @@ function New-GameArt($game, [bool]$selected) {
             $badge.BorderBrush = [Windows.Media.SolidColorBrush]::new(
                 [Windows.Media.ColorConverter]::ConvertFromString('#66708A'))
             if ($splash) {
-                # sello pequeno arriba a la izquierda, como Xbox
-                $badge.Width = 32; $badge.Height = 32
+                # sello del icono arriba a la izquierda, como Xbox
+                $seal = [math]::Max(34, [int]($artHeight * 0.28))
+                $badge.Width = $seal; $badge.Height = $seal
                 $badge.HorizontalAlignment = 'Left'
                 $badge.VerticalAlignment = 'Top'
-                $badge.Margin = New-Object System.Windows.Thickness(8, 8, 0, 0)
+                $m = [math]::Max(8, [int]($artHeight * 0.06))
+                $badge.Margin = New-Object System.Windows.Thickness($m, $m, 0, 0)
             } else {
-                $badge.Width = 84; $badge.Height = 84
+                $side = [math]::Max(56, [int]($artHeight * 0.69))
+                $badge.Width = $side; $badge.Height = $side
                 $badge.HorizontalAlignment = 'Center'
                 $badge.VerticalAlignment = 'Center'
             }
@@ -1484,7 +1658,7 @@ function New-GameArt($game, [bool]$selected) {
     } elseif (-not $splash) {
         $letter = New-Object System.Windows.Controls.TextBlock
         $letter.Text = Get-Initials $game.Name
-        $letter.FontSize = 38
+        $letter.FontSize = [math]::Max(20, [int]($artHeight * 0.32))
         $letter.FontWeight = [Windows.FontWeights]::Black
         $letter.Foreground = [Windows.Media.SolidColorBrush]::new(
             [Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
@@ -1495,17 +1669,17 @@ function New-GameArt($game, [bool]$selected) {
     }
 
     $art = New-Object System.Windows.Controls.Border
-    $art.Height = 104
+    $art.Height = $artHeight
     $art.CornerRadius = New-Object System.Windows.CornerRadius(6)
     $art.ClipToBounds = $true
     $art.Child = $grid
     return $art
 }
 
-function New-GameCard($game, [bool]$selected) {
+function New-GameCard($game, [bool]$selected, [int]$cardWidth = 452, [int]$artHeight = 238) {
     $card = New-Object System.Windows.Controls.Button
-    $card.Width = 178
-    $card.Margin = New-Object System.Windows.Thickness(0, 0, 12, 4)
+    $card.Width = $cardWidth
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, $script:cardGap, 4)
     $card.Cursor = 'Hand'
     $card.Background = [Windows.Media.Brushes]::Transparent
     $card.BorderThickness = New-Object System.Windows.Thickness(0)
@@ -1522,25 +1696,25 @@ function New-GameCard($game, [bool]$selected) {
 
     $inner = New-Object System.Windows.Controls.StackPanel
 
-    # portada: imagen del juego (splash + logo) o degradado con iniciales
-    [void]$inner.Children.Add((New-GameArt $game $selected))
+    # portada: imagen del juego (splash + logo) o azul entero con iniciales
+    [void]$inner.Children.Add((New-GameArt $game $selected $artHeight ($cardWidth - 12)))
 
     # nombre
     $title = New-Object System.Windows.Controls.TextBlock
     $title.Text = $game.Name
-    $title.FontSize = 13
+    $title.FontSize = 15
     $title.FontWeight = [Windows.FontWeights]::SemiBold
     $title.Foreground = $win.FindResource('Fg')
     $title.TextWrapping = 'Wrap'
     $title.TextTrimming = 'CharacterEllipsis'
-    $title.MaxHeight = 34
-    $title.Margin = New-Object System.Windows.Thickness(2, 9, 2, 0)
+    $title.MaxHeight = 40
+    $title.Margin = New-Object System.Windows.Thickness(2, 10, 2, 0)
     [void]$inner.Children.Add($title)
 
     # pie: consola o etiqueta de elegido
     $foot = New-Object System.Windows.Controls.TextBlock
     $foot.Text = if ($selected) { 'ELEGIDO' } else { 'Pulsa para elegir' }
-    $foot.FontSize = 10.5
+    $foot.FontSize = 11
     $foot.FontWeight = if ($selected) { [Windows.FontWeights]::Bold } else { [Windows.FontWeights]::Normal }
     $foot.Foreground = if ($selected) { $win.FindResource('Accent') } else { $win.FindResource('FgSubtle') }
     $foot.Margin = New-Object System.Windows.Thickness(2, 6, 2, 2)
@@ -1582,8 +1756,58 @@ function Update-Carousel {
     }
     $carIndex.Text = if ($list.Count -eq 1) { '1 juego' } else { "$($at + 1) de $($list.Count)" }
 
-    for ($i = 0; $i -lt $list.Count; $i++) {
-        [void]$gameCards.Children.Add((New-GameCard $list[$i] ($i -eq $at)))
+    # La tarjeta se reparte el ancho de la fila y crece hasta el alto util
+    # de esa fila: asi siempre se ve completa, sin scroll propio.
+    $availW = 900
+    $availH = 300
+    try {
+        if ($gameRow -and $gameRow.ActualWidth -gt 200) {
+            $availW = [int]$gameRow.ActualWidth - 38
+        } elseif ($playScroll -and $playScroll.ActualWidth -gt 200) {
+            $availW = [int]$playScroll.ActualWidth - 38
+        }
+        # La portada se lleva algo mas de un tercio del alto de la ventana: la
+        # tarjeta se ve entera y la pagina entera se desliza sin barra visible.
+        if ($win.ActualHeight -gt 400) {
+            $availH = [int][math]::Floor($win.ActualHeight * 0.36)
+        }
+    } catch { }
+    if ($availH -lt 190) { $availH = 190 }
+    if ($availH -gt 340) { $availH = 340 }
+    if ($availW -lt 320) { $availW = 320 }
+    if ($availH -lt 120) { $availH = 120 }
+
+    $count = $list.Count
+    $gap = 18
+    # Una sola tarjeta se lleva el ancho (hasta un tope); con varias, se
+    # ponen en fila las que quepan a un ancho comodo de 400 px o mas.
+    if ($count -eq 1) {
+        $cols = 1
+    } else {
+        $cols = [int][math]::Floor($availW / 400)
+        if ($cols -lt 1) { $cols = 1 }
+        if ($cols -gt 3) { $cols = 3 }
+        if ($cols -gt $count) { $cols = $count }
+    }
+    $width = [int][math]::Floor(($availW - ($gap * ($cols - 1))) / $cols)
+    if ($count -eq 1 -and $width -gt 680) { $width = 680 }
+
+    # Portada 16:9 del ancho; si no cabe en el alto, manda el alto.
+    $art = [int][math]::Floor(($width - 12) * 9 / 16)
+    if ($art -gt $availH) {
+        $art = $availH
+        # Se estrecha la tarjeta para que la portada siga siendo 16:9.
+        $width = [int][math]::Floor($art * 16 / 9) + 12
+    }
+    if ($width -lt 200) { $width = 200 }
+
+    $script:cardGap = $gap
+    $script:cardCols = $cols
+    $script:cardWidth = $width
+    $script:lastFit = @{ w = [int]$availW; h = [int]$availH }
+
+    for ($i = 0; $i -lt $count; $i++) {
+        [void]$gameCards.Children.Add((New-GameCard $list[$i] ($i -eq $at) $width $art))
     }
 }
 
@@ -1733,12 +1957,48 @@ $win.Add_Loaded({
     $seriesSBox.IsChecked = $script:seriesS
     $seriesXBox.IsChecked = -not $script:seriesS
     Update-Console
+    # Las tarjetas se reparten con el ancho real de la ventana ya medido.
+    $win.Dispatcher.Invoke([action] { Update-Carousel }, [System.Windows.Threading.DispatcherPriority]::Background)
+    # Nada de arrancar a media pagina: el scroll general empieza arriba.
+    if ($playScroll) {
+        $win.Dispatcher.Invoke([action] { $playScroll.ScrollToTop() }, [System.Windows.Threading.DispatcherPriority]::ApplicationIdle)
+    }
     if (@($script:games).Count -eq 0) {
         Say 'No se encontro ningun juego. Anade su carpeta en Juegos.' 'warn'
     } else {
         $n = @($script:games).Count
         Say ("Listo: {0} {1}, {2} en el panel." -f $n, $(if ($n -eq 1) { 'juego' } else { 'juegos' }), $outSize.Text)
     }
+})
+
+# El tamano de la fila de tarjetas solo se conoce tras el primer layout:
+# cuando cambia de verdad, se reparte otra vez (con guarda para no repetirse).
+if ($playScroll) {
+    $playScroll.Add_SizeChanged({
+        try {
+            $w = [int]$playScroll.ActualWidth
+            if ($w -lt 200) { return }
+            if ([math]::Abs($w - $script:lastFit.w) -gt 8) {
+                if ($script:fitTimer) { $script:fitTimer.Stop() }
+                $script:fitTimer = New-Object System.Windows.Threading.DispatcherTimer
+                $script:fitTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+                $script:fitTimer.Add_Tick({ $script:fitTimer.Stop(); Update-Carousel })
+                $script:fitTimer.Start()
+            }
+        } catch { }
+    })
+}
+
+# Al cambiar el tamano de la ventana, las tarjetas se reparten otra vez (con
+# retardo: redimensionar no debe recrear tarjetas en cada pixel).
+$script:resizeTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:resizeTimer.Interval = [TimeSpan]::FromMilliseconds(220)
+$script:resizeTimer.Add_Tick({
+    $script:resizeTimer.Stop()
+    Update-Carousel
+})
+$win.Add_SizeChanged({
+    if ($script:resizeTimer) { $script:resizeTimer.Stop(); $script:resizeTimer.Start() }
 })
 
 [void]$win.ShowDialog()
