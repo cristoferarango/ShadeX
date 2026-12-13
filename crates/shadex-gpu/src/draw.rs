@@ -1513,6 +1513,25 @@ const RECORD: usize = 2;
 /// from a root constant) is not written.
 const LIST_MOST: u32 = 1 << 14;
 
+/// Whether a table's list holds entry `place`: the places before
+/// [`LIST_MOST`]. A place past it is one the list does not write, and a
+/// buffer load there reads no descriptor at all (past a buffer's end the
+/// load is zero), which is not what the console reads (its table is the
+/// title's): a draw that selects one is dropped ([`picks_fit`] says so
+/// before anything is built).
+fn list_holds(place: u32) -> bool {
+    place < LIST_MOST
+}
+
+/// Whether every place a table's list must write beyond those its program
+/// names (the entries it selects by a root constant, the halves it moves)
+/// is one the list holds ([`list_holds`]). `false`: the draw is dropped
+/// rather than served a place not written: a silent zero descriptor there
+/// would be a quiet approximation, not the title's table.
+fn picks_fit(picks: &[u32]) -> bool {
+    picks.last().is_none_or(|&k| list_holds(k))
+}
+
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
 /// many. Entry k, at `table` + 32?k, is at or past the heap's start as
@@ -2409,6 +2428,33 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
         .count();
     first..new.len() - tail
 }
+#[cfg(test)]
+mod list_reach_tests {
+    use super::{LIST_MOST, list_holds, picks_fit};
+
+    /// The list holds every place below its most, and not that one.
+    #[test]
+    fn the_last_place_a_list_holds_is_one_below_its_most() {
+        assert!(list_holds(0));
+        assert!(list_holds(LIST_MOST - 1));
+        assert!(!list_holds(LIST_MOST));
+        assert!(!list_holds(u32::MAX));
+    }
+
+    /// A stage that reads no selected place (`picks_fit` of nothing) fits,
+    /// and so does one whose last selected place the list holds; one past
+    /// it does not, however few the others are.
+    #[test]
+    fn a_selected_place_past_the_lists_most_does_not_fit() {
+        assert!(picks_fit(&[]));
+        assert!(picks_fit(&[0]));
+        assert!(picks_fit(&[3, 7, LIST_MOST - 1]));
+        assert!(!picks_fit(&[LIST_MOST]));
+        assert!(!picks_fit(&[0, 5, LIST_MOST]));
+        assert!(!picks_fit(&[u32::MAX]));
+    }
+}
+
 #[cfg(test)]
 mod names_the_same_tests {
     use super::{OWED, names_the_same, sized_for};
@@ -5691,7 +5737,7 @@ impl State {
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| list_holds(k)) {
                 &table_plan.halves
             } else {
                 selected.clear();
@@ -5703,9 +5749,15 @@ impl State {
                 selected.extend_from_slice(&table_plan.halves);
                 selected.sort_unstable();
                 selected.dedup();
-                if selected.last().is_some_and(|&k| k >= LIST_MOST) {
-                    once!(slot, "table entry: one selected past the most a list holds is not written");
-                    selected.retain(|&k| k < LIST_MOST);
+                if !picks_fit(selected) {
+                    // A place the list does not hold reads no descriptor at
+                    // all (a buffer load past its end is 0): the draw is
+                    // dropped rather than served a place the console reads
+                    // from the title's table.
+                    let past = selected.last().copied().unwrap_or(0);
+                    once!(slot, past, "table entry: a draw selects one past the most a table's list holds, it is dropped rather than read from a place not written");
+                    crate::tablefill::add(crate::tablefill::N::Dropped, 1);
+                    return None;
                 }
                 &selected[..]
             };

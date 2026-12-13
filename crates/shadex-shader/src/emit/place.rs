@@ -55,6 +55,14 @@ pub const TYPED: u32 = 1 << 12;
 /// The bits of the word this table uses.
 pub const USED: u32 = ELEMENT_MASK | WIDTH_MASK | CHANNELS_MASK | CLASS_MASK | TYPED;
 
+/// The bits past those this table uses. They hold no size and no offset of a
+/// view: a bound a stage needs travels in the fields above (a count of
+/// channels, a width, the class), never as an absolute byte size or a byte
+/// address, which these bits could not hold without truncating a large one
+/// (a view of a whole heap's bytes). A word whose every field is at its
+/// widest sets none of them (`the_widest_place_leaves_the_free_bits_clear`).
+pub const FREE: u32 = !USED;
+
 /// How a typed view's channels convert: the formats of a family, in the
 /// order the console's buffer formats number them
 /// ([`super::lower`]'s `buffer_format`).
@@ -207,6 +215,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The word's widest fields set nothing past [`USED`]: a view's bound
+    /// (its size, its bytes) is never in this word, so no large one is
+    /// truncated here.
+    #[test]
+    fn the_widest_place_leaves_the_free_bits_clear() {
+        let widest = Place { element: 16, width: 8, channels: 4, class: Class::Packed };
+        let word = widest.encode();
+        assert_eq!(word & FREE, 0, "{widest:?} sets a free bit");
+        assert_eq!(USED | FREE, u32::MAX);
+        assert_eq!(USED & FREE, 0);
     }
 
     #[test]
