@@ -217,6 +217,8 @@ if ($askedRes -and $askedRes -ne 'auto') {
 # busca un render interno de clase 1440p (>= 2,2 MP) y, si el panel es 4K,
 # el que deja ~3,7 MP. Se elige de la lista del motor, no a mano.
 $panelPixels = if ($monitor) { $monitor.Width * $monitor.Height } else { $outSize.W * $outSize.H }
+# Escalas de la busqueda automatica (sin "native": ese es una eleccion a mano,
+# porque renderizar a tamano completo no es "buscar un render de clase 1440p").
 $scaleChoices = @(
     @{ Text = 'ultra quality'; Value = 0.77 },
     @{ Text = 'quality';       Value = 2.0 / 3.0 },
@@ -224,32 +226,64 @@ $scaleChoices = @(
     @{ Text = 'performance';   Value = 0.5 },
     @{ Text = 'ultra performance'; Value = 1.0 / 3.0 }
 )
+# Todo lo que se puede pedir a mano: lo de arriba mas native (1:1, solo
+# antialiasing por el upscaler).
+$allScales = @(@{ Text = 'native'; Value = 1.0 }) + $scaleChoices
 $askedScale = if ($opt.ContainsKey('upscaler_mode')) { $opt['upscaler_mode'] } else { 'auto' }
 $outScale = $null
 if ($askedScale -and $askedScale -ne 'auto') {
-    $outScale = $scaleChoices | Where-Object { $_.Text -eq $askedScale } | Select-Object -First 1
+    $outScale = $allScales | Where-Object { $_.Text -eq $askedScale } | Select-Object -First 1
     if (-not $outScale) {
-        throw "options.ini: upscaler_mode is auto or one of $($scaleChoices.Text -join ', '), not $askedScale"
+        throw "options.ini: upscaler_mode is auto or one of $($allScales.Text -join ', '), not $askedScale"
     }
 } else {
-    # El render interno que queremos: 1440p de clase (>= 2,2 MP). Se toma la
-    # escala mayor que lo consigue sin pasar de 3,8 MP (por encima en un 4K
-    # nativo el motor ya va sobrado y no hace falta gastar).
+    # La regla que pidio el usuario: en un panel de clase 1440p se renderiza
+    # 1:1 (nada de reescalar hacia arriba y difuminar); en un panel 4K se
+    # renderiza 1440p de verdad (2560x1440) y el upscaler lo lleva al 4K.
     $targetLow  = 2.2e6
-    $targetHigh = 3.8e6
     $renderPixels = { param($s) ($outSize.W * $s) * ($outSize.H * $s) }
-    $outScale = $scaleChoices | Where-Object { (& $renderPixels $_.Value) -ge $targetLow } | Select-Object -First 1
+    if ($panelPixels -le 5.6e6) {
+        # 1440p o menos: nativo 1:1. El upscaler solo hace de antialiasing.
+        $outScale = $allScales | Where-Object { $_.Text -eq 'native' } | Select-Object -First 1
+    } else {
+        # 4K o mas: la escala cuyo render queda mas cerca de 2560x1440, nunca
+        # por debajo de 2,2 MP (que es lo que ya se veia blando).
+        $want = 2560.0 / $outSize.W
+        $outScale = $scaleChoices |
+            Sort-Object { [math]::Abs($_.Value - $want) } |
+            Select-Object -First 1
+        if ((& $renderPixels $outScale.Value) -lt $targetLow) {
+            $outScale = $scaleChoices | Where-Object { (& $renderPixels $_.Value) -ge $targetLow } | Select-Object -First 1
+        }
+    }
     if (-not $outScale) { $outScale = $scaleChoices[-1] }
-    # En un panel grande, no bajar mas de lo necesario: la mayor escala cuyo
-    # render quepa bajo el techo.
-    $fits = $scaleChoices | Where-Object { (& $renderPixels $_.Value) -le $targetHigh }
-    if ($fits) { $outScale = $fits | Select-Object -First 1 }
 }
 
 $env:SHADEX_RESOLUTION = $outSize.Text
 # GI Ray Traced se queda en high: el motivo de bajar fue el ultimo nivel, que
 # hacia triangulos azules en los coches (lo corta settings.rs).
 $env:SHADEX_UPSCALER_SCALE = $outScale.Text
+
+# Imagen: lo que el lanzador deja elegir y el motor lee por entorno. "auto"
+# no escribe nada: queda el comportamiento por defecto del motor.
+function Set-FromIni([string]$key, [string]$envName, [string[]]$allowed) {
+    if (-not $opt.ContainsKey($key)) { return }
+    $v = ([string]$opt[$key]).Trim()
+    if (-not $v -or $v -eq 'auto') { return }
+    $hit = $allowed | Where-Object { $_ -eq $v } | Select-Object -First 1
+    if (-not $hit) {
+        throw "${ini}: $key is auto or one of $($allowed -join ', '), not $v"
+    }
+    Set-Item -Path "env:$envName" -Value $hit
+}
+
+Set-FromIni 'upscaler' 'SHADEX_UPSCALER' @('off', 'dlss', 'fsr', 'dittosr')
+Set-FromIni 'frame_generation' 'SHADEX_FRAME_GENERATION' @('off', '2x', '3x', '4x', '5x', '6x')
+Set-FromIni 'frame_generator' 'SHADEX_FRAME_GENERATOR' @('dlss', 'fsr', 'mvfg', 'ditto')
+Set-FromIni 'reflex' 'SHADEX_REFLEX' @('off', 'on', 'boost')
+Set-FromIni 'sharpening' 'SHADEX_SHARPENING' @('off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1')
+Set-FromIni 'hdr' 'SHADEX_HDR' @('off', 'on')
+Set-FromIni 'texture_detail' 'SHADEX_TEXTURE_DETAIL' @('full', '1 level down', '2 levels down')
 # Hilos: free = todos los procesadores para los hilos del título (defecto);
 # fast = atados a los mejores núcleos; title = máscaras de la consola.
 # Se cambia con "cores = ..." en options.ini.

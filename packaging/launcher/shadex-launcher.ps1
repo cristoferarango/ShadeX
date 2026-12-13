@@ -336,7 +336,7 @@ function Format-Bytes($mb) {
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ShadeX" Height="880" Width="1240"
+        Title="ShadeX" Height="1010" Width="1240"
         WindowStartupLocation="CenterScreen" WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="CanResizeWithGrip" MinWidth="960" MinHeight="620"
         FontFamily="Segoe UI" UseLayoutRounding="True">
@@ -1203,6 +1203,7 @@ $script:cardIcons = @{
 
 $script:cardValue = @{}
 $script:choiceState = @{}
+$script:cardTitle = @{}
 $script:cardGap = 18
 $script:cardCols = 1
 $script:cardWidth = 452
@@ -1359,15 +1360,31 @@ function New-ChoiceCard([string]$key, [string]$icon, [string]$title, [string[]]$
     $val.Text = Format-Choice $values[$idx]
 
     $script:choiceState[$key] = @{ values = $values; index = $idx }
-    $k = $key
+    $script:cardTitle[$key] = $title
+    # Lo que el clic necesita, capturado aqui: dentro del manejador $script:
+    # no siempre es el mismo ambito y llegaba vacio.
+    $state = $script:choiceState[$key]
+    $state.title = $title
+    $valEl = $val
+    $cardK = $key
     $card.Add_MouseEnter({ $this.Background = $win.FindResource('SurfaceHover') }.GetNewClosure())
     $card.Add_MouseLeave({ $this.Background = $win.FindResource('Surface') }.GetNewClosure())
     $card.Add_MouseLeftButtonUp({
-        $st = $script:choiceState[$k]
-        $st.index = ($st.index + 1) % $st.values.Count
-        $script:cardValue[$k].Text = Format-Choice $st.values[$st.index]
-        Set-OptionValue $k $st.values[$st.index]
-        Save-OptionsNow
+        # Un fallo aqui no puede tumbar la ventana: se apunta y se sigue.
+        try {
+            $n = @($state.values).Count
+            if ($n -lt 1) { return }
+            $state.index = ([int]$state.index + 1) % $n
+            $picked = [string](@($state.values)[[int]$state.index])
+            $valEl.Text = Format-Choice $picked
+            Set-OptionValue $cardK $picked
+            Save-OptionsNow
+        } catch {
+            try {
+                ("tarjeta {0}: {1}" -f $cardK, ($_ | Out-String)) |
+                    Out-File (Join-Path $here 'launcher-error.log') -Append -Encoding utf8
+            } catch { }
+        }
     }.GetNewClosure())
     return $card
 }
@@ -1627,11 +1644,15 @@ function New-GameArt($game, [bool]$selected, [int]$artHeight = 238, [int]$artWid
     $src = if ($logo) { $logo } else { $splash }
     if ($src) {
         $paint = New-Object System.Windows.Controls.Border
-        $brush = Get-ArtBrush $src 680
+        # Sin limite de decodificacion: se lee el archivo a su tamano real y se
+        # reduce con filtro bueno, que es lo que evita el borde borroso.
+        $brush = Get-ArtBrush $src 0
         if ($brush) {
             $brush.Stretch = [Windows.Media.Stretch]::UniformToFill
             $paint.Background = $brush
         }
+        [Windows.Media.RenderOptions]::SetBitmapScalingMode(
+            $paint, [Windows.Media.BitmapScalingMode]::HighQuality)
         $grid.Children.Add($paint) | Out-Null
     } else {
         $letter = New-Object System.Windows.Controls.TextBlock
@@ -1915,6 +1936,7 @@ $playButton.Add_Click({
 })
 
 $win.Add_Loaded({
+  try {
     Update-GameList
     Show-Pane 'Play'
     # El grupo de radios se recoloca al cargar: se fija aqui, al final.
@@ -1922,17 +1944,20 @@ $win.Add_Loaded({
     $seriesXBox.IsChecked = -not $script:seriesS
     Update-Console
     # Las tarjetas se reparten con el ancho real de la ventana ya medido.
-    $win.Dispatcher.Invoke([action] { Update-Carousel }, [System.Windows.Threading.DispatcherPriority]::Background)
+    try { Update-Carousel } catch { }
     # Nada de arrancar a media pagina: el scroll general empieza arriba.
-    if ($playScroll) {
-        $win.Dispatcher.Invoke([action] { $playScroll.ScrollToTop() }, [System.Windows.Threading.DispatcherPriority]::ApplicationIdle)
-    }
+    if ($playScroll) { try { $playScroll.ScrollToTop() } catch { } }
+  } catch {
+    try { ("LOADED: " + ($_ | Out-String) + $_.ScriptStackTrace) | Out-File (Join-Path $here 'launcher-error.log') -Append -Encoding utf8 } catch { }
+  }
+  try {
     if (@($script:games).Count -eq 0) {
         Say 'No se encontro ningun juego. Anade su carpeta en Juegos.' 'warn'
     } else {
         $n = @($script:games).Count
         Say ("Listo: {0} {1}, {2} en el panel." -f $n, $(if ($n -eq 1) { 'juego' } else { 'juegos' }), $outSize.Text)
     }
+  } catch { }
 })
 
 # El tamano de la fila de tarjetas solo se conoce tras el primer layout:
