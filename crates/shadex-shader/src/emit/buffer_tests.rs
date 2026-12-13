@@ -686,9 +686,14 @@ mod gpu {
     }
 
     /// A place of a table is one eight-byte record: its slot, then its
-    /// metadata word (`draw::RECORD`). The program takes the table's second
-    /// place (console table byte 32) and stores `format_xy` of (9, 8) at each
-    /// lane's element through that place's typed view:
+    /// metadata word (`draw::RECORD`). The program loads the table entry at
+    /// byte offset 32 (the table's second place) and stores `format_xy` of
+    /// (9, 8) at each lane's element through that place's typed view. The
+    /// offset is an SGPR the program fills with a constant; an offset *derived
+    /// from a root constant* is still refused by the resource tracer (`an
+    /// offset from a root parameter`, `smem_address` in `resource.rs`) rather
+    /// than guessed at, so this test pins the record's arithmetic and not yet
+    /// root-constant place selection.
     ///
     /// - the slot at `8 * 1` names the heap's second slot, so the store lands
     ///   in the buffer's second half and the first is untouched;
@@ -699,13 +704,13 @@ mod gpu {
     /// The two cases fail differently when the arithmetic is wrong: a slot
     /// read at `4 * 1` (the old four-byte record) names the heap's first
     /// slot, and a word read at `8 * 1` (the slot's own dword) says the
-    /// seed's record has one channel, so both land in the first half or
-    /// write z and w zero there.
+    /// record has one channel, so both land in the first half or write z and
+    /// w zero there.
     #[test]
     fn a_table_place_is_one_eight_byte_record_of_slot_and_metadata() {
         use super::super::place::{Class, Place};
-        let mut body = vec![s_mov_b32(13, 128 + 32)];
-        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13)); // the table's place 1
+        let mut body = vec![s_mov_b32(13, 128 + 32)]; // s13 = 32: the table's place 1
+        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13)); // the place s0 names
         body.extend_from_slice(&vop1_lit(0x01, 1, 9.0f32.to_bits()));
         body.extend_from_slice(&vop1_lit(0x01, 2, 8.0f32.to_bits()));
         body.extend_from_slice(&mubuf(0x05, 1, 0, 8, true, 0)); // format_xy
@@ -738,7 +743,8 @@ mod gpu {
                 continue;
             }
             for (records, want) in cases {
-                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true) {                    Ok(words) => words,
+                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true) {
+                    Ok(words) => words,
                     Err(e) => panic!("{backend}: {e}"),
                 };
                 // The first half (the heap's first slot: bytes 0..256) keeps

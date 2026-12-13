@@ -1495,10 +1495,13 @@ impl Bits {
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
 
-/// The most words of a table's list still copied so that entries its stage
+/// The most places of a table's list still copied so that entries its stage
 /// reads as slots alone ([`HostShader::slot_views`]) may name single slots:
-/// 16 KiB. Past it the list keeps the heap form.
-const VIEWED_WORDS_MAX: usize = 4096;
+/// 4096 places, 32 KiB of records ([`RECORD`]). Past it the list keeps the
+/// heap form. (The reach is the one a four-byte record had at 16 KiB: a list
+/// that named single slots before still does, with the word beside each
+/// slot costing the other 16 KiB.)
+const VIEWED_PLACES_MAX: usize = 4096;
 
 /// The words of a place's record in a stage's list: the host view slot the
 /// descriptor stands as, then its metadata word (`crate::place`). A
@@ -5737,7 +5740,7 @@ impl State {
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .filter(|_| built.words.len() * RECORD <= VIEWED_WORDS_MAX)
+                .filter(|_| built.words.len() <= VIEWED_PLACES_MAX)
                 .collect();
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
