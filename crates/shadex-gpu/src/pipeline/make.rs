@@ -318,6 +318,25 @@ impl Pending {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
 
+    /// Settles a pipeline whose make panicked: no host pipeline, and never
+    /// made again in this run.
+    ///
+    /// A panic inside `make` used to leave it `MAKING` with `made` unset, so
+    /// `claim` refused it and `pop` passed it over for ever, while a waiter
+    /// looped on `made` under [`DONE`] with no deadline: a title thread that
+    /// stops with no crash, which `docs/threads.md` forbids. Settling it as
+    /// the `left_out` refusal is settled (`made` set, [`NOT_QUEUED`]) makes
+    /// the waiter stop and the draw be dropped instead.
+    pub(super) fn abandon(&self) {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.warmed.store(true, Ordering::Relaxed);
+        let _ = self.made.set(None);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
@@ -1673,8 +1692,14 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    // Guarded as a worker's is: this runs on a title thread, where a panic
+    // would unwind through the draw record. A panic settles the pipeline as a
+    // refusal instead, so the draw is dropped and no waiter waits for ever.
+    let made = super::blobs::in_play(|| shadex_core::threads::guarded("a pipeline made on a title thread", || p.make()));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    if made.is_none() {
+        p.abandon();
+    }
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
 }
@@ -2887,10 +2912,11 @@ fn workers() -> bool {
                             // worker with it: with one worker lost per bad
                             // pipeline, the queue would end up made on the
                             // title's own thread (a stutter per draw). Said by
-                            // `guarded`; the waiters time out as they would
-                            // for a maker that left, and the pipeline is made
-                            // by the draw that waits on it.
-                            shadex_core::threads::guarded("a pipeline worker", || p.make());
+                            // `guarded`; a panic settles the pipeline as a
+                            // refusal so no waiter waits for it for ever.
+                            if shadex_core::threads::guarded("a pipeline worker", || p.make()).is_none() {
+                                p.abandon();
+                            }
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -3374,6 +3400,20 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_whose_make_panicked_does_not_hang_its_waiter() {
+        let p = Pending::new(Vec::new(), None);
+        // As the worker leaves it after a panic: MAKING, nothing made.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!claim(&p), "a claimed pipeline is not handed out again");
+        p.abandon();
+        // The waiter's loop reads `made` (`wait_for`): settled, it ends.
+        assert!(p.made.get().is_some(), "a panicked pipeline must be settled, not left unmade");
+        assert!(p.made.get().is_some_and(Option::is_none), "it must settle as a refusal");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!claim(&p), "a refusal is not queued again");
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {

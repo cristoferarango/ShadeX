@@ -415,6 +415,16 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`shadex_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    // A lowering panic must cost a draw, not the title: a panic here unwinds
+    // out of the D3D12 vtable entry and aborts the process. `guarded` reports
+    // it once and this returns a refusal, which takes the same path as any
+    // other refused program (`shader_replace`'s substitute, or the draw
+    // dropped, as `make` already does for a program that does not translate).
+    shadex_core::threads::guarded("a shader translation", || translate_inner(container, quad_masked))
+        .unwrap_or_else(|| Err("the translator panicked".to_owned()))
+}
+
+fn translate_inner(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use shadex_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
