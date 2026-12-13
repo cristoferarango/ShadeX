@@ -82,6 +82,8 @@ pub(crate) struct Lowered {
     pub dword_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::dword_accesses`].
     pub dword_accesses: u32,
+    /// See [`super::HostShader::offset_views`].
+    pub offset_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
@@ -737,15 +739,18 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
-    /// [`Self::places_stored_as_dwords`], found before the code is lowered:
-    /// the places whose typed stores the host may serve through a raw view of
-    /// the same bytes ([`super::place::RAW_VIEW`]), and which the stores of
-    /// this program through them take as their dwords.
-    dword_only: std::collections::BTreeSet<(u8, u32)>,
+    /// [`Self::places_as_dwords`], found before the code is lowered: the
+    /// places whose typed accesses the host may serve through a raw view of
+    /// the same bytes ([`super::place::RAW_VIEW`]), and how each is served
+    /// ([`dwords::Dword`]).
+    dword_only: std::collections::BTreeMap<(u8, u32), dwords::Dword>,
     /// The places whose stores were lowered so
     /// ([`super::HostShader::dword_views`]), and the stores so lowered.
     dword_views: std::collections::BTreeSet<(u8, u32)>,
     dword_accesses: u32,
+    /// The places whose raw view is their only lowering
+    /// ([`dwords::Dword::Required`]; [`super::HostShader::offset_views`]).
+    offset_views: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
@@ -5443,6 +5448,7 @@ impl<'a> Lower<'a> {
             dword_only: Default::default(),
             dword_views: Default::default(),
             dword_accesses: 0,
+            offset_views: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
@@ -6133,7 +6139,7 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
-        self.dword_only = self.places_stored_as_dwords();
+        self.dword_only = self.places_as_dwords();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -6361,6 +6367,7 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             dword_views: std::mem::take(&mut self.dword_views).into_iter().collect(),
             dword_accesses: self.dword_accesses,
+            offset_views: std::mem::take(&mut self.offset_views).into_iter().collect(),
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
@@ -17691,25 +17698,30 @@ impl<'a> Lower<'a> {
     /// groups at once is relying on byte enables a typed UAV cannot express.
     ///
     /// The exact repair is a per-place dword layout for the views such a store
-    /// is lowered through ([`Self::places_stored_as_dwords`]): where the
-    /// program only ever stores through the place and the view's channels are
-    /// whole dwords of an unconverted class
+    /// is lowered through ([`Self::places_as_dwords`]): where the view's
+    /// channels are whole dwords of an unconverted class
     /// ([`super::place::Place::whole_dwords`]), the host shows a raw view of
     /// the same bytes there and sets the word's [`super::place::RAW_VIEW`]
     /// bit, and the store is [`Self::typed_store_raw`]: its own channels'
-    /// dwords, the console's byte enables, no read. Every other place keeps
-    /// the typed store and its read, since nothing says a view picked at run
-    /// time has that layout.
+    /// dwords, the console's byte enables, no read. A place the program only
+    /// reaches as whole dwords keeps the typed store as well, for a view the
+    /// host could not twin ([`dwords::Dword::Branch`]); one it also
+    /// reads or addresses at an offset has no typed form and is shown a raw
+    /// view alone ([`dwords::Dword::Required`]). Every other place
+    /// keeps the typed store and its read, since nothing says a view picked
+    /// at run time has that layout.
+    #[allow(clippy::too_many_arguments)]
     fn typed_store(
         &mut self,
         site: Site,
         src: &Source,
         index: Option<V>,
+        off: V,
         vals: &[V],
         count: u32,
         guard: Option<V>,
         u: u32,
-        dword: bool,
+        dword: Option<dwords::Dword>,
     ) -> Result<(), Why> {
         let at = self.begin_guarded(guard);
         let index = index.unwrap_or(self.s.m.i32(0));
@@ -17731,20 +17743,28 @@ impl<'a> Lower<'a> {
             }
             None => None,
         };
-        // A place the host may serve through a raw view of the same bytes
-        // ([`Self::places_stored_as_dwords`]): where its word says it does,
-        // the store writes its own channels' dwords and nothing else, the
-        // console's byte enables, with no read of the element (this branch
-        // and the typed one join again after).
         let typed = |l: &mut Self| {
             let channels = channels;
             l.typed_store_typed(site, src, index, iu, vals, count, u, channels)
         };
-        if !dword {
+        // No typed access names the place: the raw view is its only lowering,
+        // and the host shows one (or a null raw view where it has none).
+        if let Some(dwords::Dword::Required) = dword {
+            let word = word.ok_or("a dword store at a place with no word")?;
+            self.typed_store_raw(site, src, index, off, vals, count, u, word, true)?;
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        if dword.is_none() {
             typed(self)?;
             self.end_guarded(at, &[]);
             return Ok(());
         }
+        // A place the host may serve through a raw view of the same bytes
+        // ([`Self::places_as_dwords`]): where its word says it does, the
+        // store writes its own channels' dwords and nothing else, the
+        // console's byte enables, with no read of the element (this branch
+        // and the typed one join again after).
         let word = word.ok_or("a dword store at a place with no word")?;
         let (on_raw, on_typed, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         let bit = self.s.m.i32(super::place::RAW_VIEW);
@@ -17754,7 +17774,7 @@ impl<'a> Lower<'a> {
         let is_raw = self.s.m.cmp(c, pred::NE, set, zero);
         self.s.m.terminate(self.cur, Term::CondBr(is_raw, on_raw, on_typed));
         self.cur = on_raw;
-        self.typed_store_raw(site, src, index, vals, count, u, word)?;
+        self.typed_store_raw(site, src, index, off, vals, count, u, word, false)?;
         self.s.m.terminate(self.cur, Term::Br(join));
         self.cur = on_typed;
         typed(self)?;
@@ -17812,31 +17832,33 @@ impl<'a> Lower<'a> {
     /// ([`super::place::Place::whole_dwords`]: four-byte channels of a float,
     /// unsigned or signed class, no packed element), so every channel is one
     /// dword of the element and the byte offset is the element's size times
-    /// the index, plus the bytes the host's raw view begins before the
-    /// title's (`shader.rs` `SLOT_SHIFTS`).
+    /// the index, plus the access's own byte `off`, plus the bytes the host's
+    /// raw view begins before the title's (`shader.rs` `SLOT_SHIFTS`).
+    ///
+    /// `required`: the place's raw view is its only lowering
+    /// ([`dwords::Dword::Required`]), which the host must know
+    /// ([`super::HostShader::offset_views`]).
+    #[allow(clippy::too_many_arguments)]
     fn typed_store_raw(
         &mut self,
         site: Site,
         src: &Source,
         index: V,
+        off: V,
         vals: &[V],
         count: u32,
         u: u32,
         word: V,
+        required: bool,
     ) -> Result<(), Why> {
         let c = self.cur;
         let place = self.table_place(src).ok_or("a dword store at a place the code computes")?;
         self.dword_views.insert(place);
         self.dword_accesses += 1;
-        let field = self.s.m.i32(super::place::ELEMENT_MASK);
-        let one = self.s.m.i32(1);
-        let element = self.s.m.bin(c, Bin::And, word, field);
-        let element = self.s.m.bin(c, Bin::Add, element, one);
-        let byte = self.s.m.bin(c, Bin::Mul, index, element);
-        let byte = match self.view_shift_bounded(src, false)? {
-            Some((shift, shift_max)) => self.shifted_bounded(byte, shift, shift_max),
-            None => byte,
-        };
+        if required {
+            self.offset_views.insert(place);
+        }
+        let byte = self.dword_address(src, word, index, off)?;
         let h = self.handle(site, src, false, (11 | u, 0))?;
         let iu = self.s.m.undef(self.s.t.i32);
         let mut args = vec![h, byte, iu];
@@ -17853,6 +17875,61 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
         Ok(())
+    }
+
+    /// The byte address of a typed access through a raw view of the place
+    /// `src` (`word` its metadata word): the element's real size, which only
+    /// the word says, times the element `index`, then the access's own byte
+    /// `off`, then the bytes the host's raw view begins before the title's
+    /// view (`shader.rs` `SLOT_SHIFTS`).
+    ///
+    /// The console's own address is that of a byte: the hardware multiplies
+    /// the index by the view's element and adds the instruction's offset, and
+    /// a typed access of DXIL can name neither the offset nor an element size
+    /// it does not have, so every such access is a raw one at this byte.
+    fn dword_address(&mut self, src: &Source, word: V, index: V, off: V) -> Result<V, Why> {
+        let c = self.cur;
+        let field = self.s.m.i32(super::place::ELEMENT_MASK);
+        let one = self.s.m.i32(1);
+        let element = self.s.m.bin(c, Bin::And, word, field);
+        let element = self.s.m.bin(c, Bin::Add, element, one);
+        let byte = self.s.m.bin(c, Bin::Mul, index, element);
+        let byte = self.s.m.bin(c, Bin::Add, byte, off);
+        Ok(match self.view_shift_bounded(src, false)? {
+            Some((shift, shift_max)) => self.shifted_bounded(byte, shift, shift_max),
+            None => byte,
+        })
+    }
+
+    /// [`Self::typed_store`]'s raw load of a place whose accesses are whole
+    /// dwords ([`dwords::Dword`]): the `count` dwords the opcode names
+    /// at the place's element `index`, the access's own byte `off` and the
+    /// bytes the host's raw view begins before the title's
+    /// ([`Self::dword_address`]). A float channel's bits and an integer one's
+    /// are the same dword, so nothing converts.
+    #[allow(clippy::too_many_arguments)]
+    fn typed_load_raw(
+        &mut self,
+        site: Site,
+        src: &Source,
+        index: V,
+        off: V,
+        count: u32,
+        u: u32,
+        word: V,
+        required: bool,
+    ) -> Result<V, Why> {
+        let c = self.cur;
+        let place = self.table_place(src).ok_or("a dword load at a place the code computes")?;
+        self.dword_views.insert(place);
+        self.dword_accesses += 1;
+        if required {
+            self.offset_views.insert(place);
+        }
+        let byte = self.dword_address(src, word, index, off)?;
+        let h = self.handle(site, src, false, (11 | u, 0))?;
+        let mask = (1u8 << count) - 1;
+        Ok(self.s.raw_buffer_load_i32(c, h, byte, mask, 4, false))
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -18286,14 +18363,17 @@ impl<'a> Lower<'a> {
                 // access, or of the place the host binds the view at, are a
                 // store this does not place, and is refused rather than
                 // written to the wrong element.
-                if !matches!(off, V::Const(0)) {
+                //
+                // A place whose accesses are whole dwords
+                // ([`Self::places_as_dwords`]) is the exception: the host
+                // shows a raw view of the same bytes at it and the store is
+                // their dwords at the byte the element's real size and the
+                // offset make ([`Self::typed_store_raw`]).
+                let dword = self.dword_place(src, inst);
+                if dword.is_none() && !matches!(off, V::Const(0)) {
                     return Err("a typed buffer store at an offset");
                 }
-                // A place whose stores the host may serve through a raw view
-                // of the same bytes ([`Self::places_stored_as_dwords`]): its
-                // word says whether it did, and the store takes that arm.
-                let dword = self.dword_place(src, inst).is_some();
-                return self.typed_store(site, src, index, &vals, count, guard, u, dword);
+                return self.typed_store(site, src, index, off, &vals, count, guard, u, dword);
             } else if typed {
                 // A view the host's table of strides marks one of 32-bit
                 // integers (`scalar_uint`), and one the shader moves halves
@@ -18352,33 +18432,42 @@ impl<'a> Lower<'a> {
         let r = if typed {
             // The element is the index the code gives; bytes of an offset in
             // the access or in the place the host binds the view at are not
-            // placed.
-            if !matches!(off, V::Const(0)) {
-                return Err("a typed buffer load at an offset");
-            }
-            if uav {
-                self.s.flags |= flags::TYPED_UAV_LOADS;
-            }
-            let index = index.unwrap_or(self.s.m.i32(0));
-            if scalar_uint || halves {
-                if let Some(place) = half {
-                    self.half_views.insert(place);
-                    self.half_accesses += 1;
-                }
-                let kind = if scalar_uint { 0x105 } else { 0x405 };
-                let h = self.handle(site, src, false, (10 | u, kind))?;
-                let ret = self.s.t.res_ret_i32;
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+            // placed by a typed access. A place whose accesses are whole
+            // dwords is read as the dwords it is, at the byte the element's
+            // real size and the offset make ([`Self::typed_load_raw`]).
+            if let Some(dword) = self.dword_place(src, inst) {
+                let word = self.place_word(src)?.ok_or("a dword load at a place with no word")?;
+                let index = index.unwrap_or(self.s.m.i32(0));
+                let required = dword == dwords::Dword::Required;
+                self.typed_load_raw(site, src, index, off, count, u, word, required)?
             } else {
-                let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                self.s.op(
-                    c,
-                    "bufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    68,
-                    &[h, index, iu],
-                )
+                if !matches!(off, V::Const(0)) {
+                    return Err("a typed buffer load at an offset");
+                }
+                if uav {
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                }
+                let index = index.unwrap_or(self.s.m.i32(0));
+                if scalar_uint || halves {
+                    if let Some(place) = half {
+                        self.half_views.insert(place);
+                        self.half_accesses += 1;
+                    }
+                    let kind = if scalar_uint { 0x105 } else { 0x405 };
+                    let h = self.handle(site, src, false, (10 | u, kind))?;
+                    let ret = self.s.t.res_ret_i32;
+                    self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                } else {
+                    let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                    self.s.op(
+                        c,
+                        "bufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        68,
+                        &[h, index, iu],
+                    )
+                }
             }
         } else {
             let mask_bits = (1u8 << count) - 1;

@@ -428,7 +428,7 @@ mod gpu {
             half_views: l.half_views,
             half_accesses: l.half_accesses,
             dword_views: l.dword_views,
-            dword_accesses: l.dword_accesses,
+            dword_accesses: l.dword_accesses,            offset_views: l.offset_views,
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
@@ -687,10 +687,108 @@ mod gpu {
         assert!(!whole.iter().any(|o| o == "bufferLoad.f32"), "four channels: nothing read first: {whole:?}");
     }
 
+    /// A table place every access of which is a store of whole dwords at its
+    /// element is stored through a raw view of the same bytes where the host
+    /// shows one (`RAW_VIEW`) and through the typed view where it does not:
+    /// the raw store writes its own channels' dwords, the console's byte
+    /// enables, and reads nothing of the element. The host is told the place
+    /// (`dword_views`) and not told a raw view is its only lowering.
+    #[test]
+    fn a_store_of_whole_dwords_takes_the_raw_arm_where_the_word_says_so() {
+        let mut body = vec![vop1(0x001, 5, 128)]; // element v0
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 480 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x05, 1, 5, 12, true, 0)); // format_xy of v[1:2]
+        let (shader, ops) = super::super::shader::recording(|| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert_eq!(lowered.dword_views, [(1, 480)], "the place the host twins");
+                assert!(lowered.offset_views.is_empty(), "no access at a byte offset");
+            })
+        });
+        assert_eq!(ops.iter().filter(|o| *o == "bufferStore.f32").count(), 2, "a store per arm: {ops:?}");
+        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "the kept arm reads first: {ops:?}");
+        // The raw arm is emitted before the typed one, and is no read.
+        let raw = ops.iter().position(|o| *o == "rawBufferStore.i32").expect("a raw store");
+        let typed = ops.iter().position(|o| *o == "bufferStore.f32").expect("the typed arm");
+        assert!(raw < typed, "the raw arm first: {ops:?}");
+        validate_dxil(&shader.dxil, "a store of whole dwords through a raw view");
+    }
+
+    /// A store at a byte offset of its element is its dwords at that byte
+    /// through the raw view alone: no typed access names the place (a typed
+    /// store writes the element the code gives), so no typed arm is emitted,
+    /// and the host is told the place (`offset_views`) to show one there
+    /// whether or not the title's view can be twinned.
+    #[test]
+    fn a_store_at_a_byte_offset_is_its_dwords_at_that_byte() {
+        let mut body = vec![vop1(0x001, 5, 128)];
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 480 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x04, 1, 5, 12, true, 8)); // format_x at byte 8
+        let (shader, ops) = super::super::shader::recording(|| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert_eq!(lowered.dword_views, [(1, 480)]);
+                assert_eq!(lowered.offset_views, [(1, 480)], "the raw view is the place's only lowering");
+            })
+        });
+        // (The program's own trailing dword store is a raw one too: two of them, and none typed.)
+        assert_eq!(ops.iter().filter(|o| *o == "rawBufferStore.i32").count(), 2, "the store and the program's trailing one: {ops:?}");
+        assert!(!ops.iter().any(|o| o == "bufferStore.f32"), "no typed arm at an offset: {ops:?}");
+        validate_dxil(&shader.dxil, "a store of whole dwords at a byte offset");
+    }
+
+    /// A load at a byte offset of its element is its dwords there: the place
+    /// has no typed lowering for it either, and the host is told so.
+    #[test]
+    fn a_load_at_a_byte_offset_is_its_dwords() {
+        let mut body = vec![vop1(0x001, 5, 128)];
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 480 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x01, 0, 5, 12, true, 4)); // format_xy at byte 4
+        let (shader, ops) = super::super::shader::recording(|| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert_eq!(lowered.offset_views, [(1, 480)]);
+                // No typed access names the place: nothing goes through a typed load.
+                assert!(lowered.typed_buffer_accesses.is_empty(), "{:?}", lowered.typed_buffer_accesses);
+            })
+        });
+        assert!(!ops.iter().any(|o| o == "bufferLoad.f32"), "no typed load at an offset: {ops:?}");
+        // The place's record and the two channels' dwords, all raw.
+        assert!(ops.iter().filter(|o| *o == "rawBufferLoad.i32").count() >= 5, "{ops:?}");
+        validate_dxil(&shader.dxil, "a load of whole dwords at a byte offset");
+    }
+
+    /// A load at the place's element is the typed view's: it places the
+    /// element exactly, and the host is told nothing of the place, so no raw
+    /// view is made there and a store beside it keeps its read.
+    #[test]
+    fn a_load_at_its_element_stays_typed() {
+        let mut body = vec![vop1(0x001, 5, 128)];
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 480 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x00, 0, 5, 12, true, 0)); // format_x of the element
+        let (_, ops) = super::super::shader::recording(|| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert!(lowered.dword_views.is_empty(), "no raw view at the place");
+                assert!(lowered.offset_views.is_empty());
+                assert_eq!(
+                    lowered.typed_buffer_accesses.first(),
+                    Some(&("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None))
+                );
+            })
+        });
+        // The place's word is read raw (its record); nothing of the view is.
+        assert_eq!(ops.iter().filter(|o| *o == "rawBufferLoad.i32").count(), 3, "{ops:?}");
+        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "{ops:?}");
+    }
+
     /// The resource tracer's answer for `body` in [`build_two_view_cs`]'s program (the IR
     /// alone: no device), and its structured form.
-    fn trace_two_views(body: &[u32]) -> Result<resource::Resources, crate::ShaderError> {
-        let mut words = vec![s_mov_b32(5, 0x80)];
+    fn trace_two_views(body: &[u32]) -> Result<resource::Resources, crate::ShaderError> {        let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(body);
         words.push(S_ENDPGM);
@@ -3815,7 +3913,7 @@ mod gpu {
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 dword_views: l.dword_views,
-                dword_accesses: l.dword_accesses,
+                dword_accesses: l.dword_accesses,                offset_views: l.offset_views,
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
@@ -4749,6 +4847,7 @@ mod gpu {
             half_accesses: pl.half_accesses,
             dword_views: pl.dword_views,
             dword_accesses: pl.dword_accesses,
+            offset_views: pl.offset_views,
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,

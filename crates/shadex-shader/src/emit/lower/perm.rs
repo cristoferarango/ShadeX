@@ -334,7 +334,7 @@ mod tests {
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 dword_views: l.dword_views,
-                dword_accesses: l.dword_accesses,
+                dword_accesses: l.dword_accesses,                offset_views: l.offset_views,
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,

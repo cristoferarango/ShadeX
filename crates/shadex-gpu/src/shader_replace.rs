@@ -1297,6 +1297,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.half_accesses = 0;
     host.dword_views.clear();
     host.dword_accesses = 0;
+    host.offset_views.clear();
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`shadex_shader::emit::BYTES_IN_HEAP`).
@@ -1395,6 +1396,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_accesses: 0,
         dword_views: Vec::new(),
         dword_accesses: 0,
+        offset_views: Vec::new(),
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),

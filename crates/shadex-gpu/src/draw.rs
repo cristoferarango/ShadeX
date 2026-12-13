@@ -5848,7 +5848,7 @@ impl State {
             } else {
                 raw_places(heap, &self.live, table, &table_plan.raw, &built.entries, &built.at)
             };
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && raw.is_empty() && reach as usize <= len {
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && raw.is_empty() && table_plan.required.is_empty() && reach as usize <= len {
                 // (The list lies in the chunk as records, two words a place.)
                 starts.push(Placed { slot, source: Source::Table(at), len: len * RECORD, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5920,12 +5920,47 @@ impl State {
                 }
                 if !raw.is_empty() {
                     crate::tablefill::add(crate::tablefill::N::RawViews, raw.len() as u64);
-                    for (k, kind, view) in raw {
+                    for (k, kind, view) in &raw {
+                        let (k, kind, view) = (*k, *kind, view);
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
                         readable(list, kind, &view, None);
+                        if let Some(w) = words.get_mut(start + 2 * k as usize) {
+                            *w = pack_table_word(index, host);
+                            if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
+                                *m |= shadex_shader::emit::place::RAW_VIEW;
+                            }
+                        }
+                    }
+                }
+                // The entries a raw view alone serves (`required`,
+                // `HostShader::offset_views`: a typed load or an access at a
+                // byte offset of whole dwords): each is shown a raw view of
+                // the bytes, and where the title's view cannot be twinned
+                // ([`raw_places`] found none) a null one, which reads zeros
+                // and drops writes: a raw access through the title's typed
+                // view is a mismatch, and one through another resource's
+                // bytes is not a thing to do. The place's metadata word is
+                // the title's (its element's size is what the index scales
+                // by), marked raw.
+                if !table_plan.required.is_empty() {
+                    for &k in &table_plan.required {
+                        if raw.iter().any(|r| r.0 == k) {
+                            continue;
+                        }
+                        let index = self.single(heap_key, host)?;
+                        host.null_raw_uav_at(index);
+                        crate::tablefill::add(crate::tablefill::N::RawViewsNull, 1);
+                        once!(
+                            slot,
+                            k,
+                            entry = k,
+                            "table entry: a place only a raw view serves (a typed load or a byte offset of whole \
+                             dwords), and the title's view there is not one that can be twinned: shown a null raw \
+                             view, its reads zeros and its writes dropped"
+                        );
                         if let Some(w) = words.get_mut(start + 2 * k as usize) {
                             *w = pack_table_word(index, host);
                             if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {

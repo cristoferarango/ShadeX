@@ -307,6 +307,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, dword);
     }
     word(&mut out, s.dword_accesses);
+    word(&mut out, s.offset_views.len() as u32);
+    for &(slot, dword) in &s.offset_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     for n in s.lds_meetings {
         word(&mut out, n);
     }
@@ -401,6 +406,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         dword_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let dword_accesses = r.word()?;
+    let n = r.word()? as usize;
+    let mut offset_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        offset_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     let lds_meetings = [r.word()?, r.word()?];
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
@@ -426,6 +436,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_accesses,
         dword_views,
         dword_accesses,
+        offset_views,
         lds_meetings,
         constant_reads,
         slot_views,
