@@ -160,6 +160,15 @@ pub(super) fn lds_fits(dwords: u32, mesh: bool) -> bool {
     dwords <= lds_limit(mesh)
 }
 
+/// The dword of a program's group memory that a write past the program's LDS
+/// is aimed at ([`Lower::write_index`]), and how many dwords the group's
+/// allocation then takes: one past `dwords`, where the host still has room
+/// for it (`None`: the program's LDS fills the host's, so its stores keep
+/// the bounds guard instead).
+pub(super) fn lds_sink_dwords(dwords: u32, mesh: bool) -> Option<u32> {
+    (dwords > 0 && lds_fits(dwords + 1, mesh)).then_some(dwords)
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 
 /// The host's thread-group shared memory: 32 KiB, in dwords, for every stage
@@ -5359,13 +5368,10 @@ impl<'a> Lower<'a> {
         // a guard around every store would add ([`Lower::ds`]). A program
         // whose LDS fills the host's limit has none to spare and guards its
         // stores instead.
-        let lds_sink = if s.lds_dwords > 0 && lds_fits(s.lds_dwords + 1, s.mesh.is_some()) {
-            let at = s.lds_dwords;
+        let lds_sink = lds_sink_dwords(s.lds_dwords, s.mesh.is_some());
+        if lds_sink.is_some() {
             s.lds_dwords += 1;
-            Some(at)
-        } else {
-            None
-        };
+        }
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -10135,7 +10141,58 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if self.s.lds_dwords == 0 {
-            return Err("LDS the program does not allocate");
+            // A program that declares no group memory has none: every address
+            // there is past it, so RDNA2 reads 0 and drops every write and
+            // atomic. ShadeX allocates none (a dword past the declaration
+            // would be memory the console program never had), so the reads'
+            // registers take 0 — the half a `_d16` read keeps, the other —
+            // and a result the console returns reads 0. A read's data
+            // operand is not taken: no lane's register is followed anywhere.
+            let reads = if name.starts_with("ds_read2") {
+                let w = match name.rsplit('_').next() {
+                    Some("b64") => 2,
+                    _ => 1,
+                };
+                2 * w
+            } else if name.starts_with("ds_read") {
+                match name.rsplit('_').next() {
+                    Some("b64") => 2,
+                    Some("b96") => 3,
+                    Some("b128") => 4,
+                    _ => 1,
+                }
+            } else if name.contains("_rtn") || name.starts_with("ds_cmpst") {
+                match name.rsplit('_').next() {
+                    Some("b64") => 2,
+                    _ => 1,
+                }
+            } else {
+                // A write (or an atomic whose result is dropped): nothing
+                // reaches any memory, so there is nothing to emit.
+                0
+            };
+            if reads > 0 {
+                let reg = dst_reg.ok_or("an LDS result")?;
+                let zero = self.s.m.i32(0);
+                let half = name.ends_with("_d16") || name.ends_with("_d16_hi");
+                if half && reads == 1 {
+                    // `_d16` fills a register's low half, `_d16_hi` its high
+                    // one, and keeps the other.
+                    let old = match inst.read(Reg::V(reg)) {
+                        Some(v) => self.i32_of(v)?,
+                        None => zero,
+                    };
+                    let low = self.s.m.i32(0xFFFF);
+                    let keep = if name.ends_with("_d16_hi") { low } else { self.s.m.i32(0xFFFF_0000) };
+                    let x = self.s.m.bin(c, Bin::And, old, keep);
+                    self.write(inst, Reg::V(reg), x, guard);
+                } else {
+                    for k in 0..reads {
+                        self.write(inst, Reg::V(reg + k as u8), zero, guard);
+                    }
+                }
+            }
+            return Ok(());
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // A read is a load every lane that gets here makes, whose result a lane outside EXEC
@@ -10282,8 +10339,11 @@ impl<'a> Lower<'a> {
                 };
                 self.write(inst, Reg::V(reg), x, guard);
             } else {
-                // Clear, then set: two atomics, so lanes writing other
-                // bytes of the dword keep theirs.
+                // The byte (or half) written with the dword's other bits kept
+                // ([`Self::lds_write_bits`]): a compare-exchange loop rather
+                // than a clear and a set, so that two lanes writing the same
+                // byte leave one of their values, as the console's byte
+                // enables do — a clear and a set could leave their union.
                 let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 if name != base {
                     // The data's high half.
@@ -10295,13 +10355,20 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, mask, sh);
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
-                use super::bitcode::Rmw;
-                let (index, bound) = self.write_index(index, inside);
-                let guard = self.both_guards(guard, bound);
-                let p = element(self, index);
+                // A lane past the program's LDS writes nothing, and its dword
+                // is not taken: the pointer is aimed at dword 0, which the
+                // guard keeps the lane from ever reaching.
+                let p = match inside {
+                    Some(g) => {
+                        let z = self.s.m.i32(0);
+                        let at = self.s.m.select(c, g, index, z);
+                        element(self, at)
+                    }
+                    None => element(self, index),
+                };
+                let guard = self.both_guards(guard, inside);
                 let at = self.begin_guarded(guard);
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                self.lds_write_bits(p, x, keep);
                 self.end_guarded(at, &[]);
             }
             return Ok(());
@@ -10464,6 +10531,32 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
         self.cur = exit;
         old
+    }
+
+    /// `ds_write_b8`, `ds_write_b16` and their `_d16[_hi]` forms: writes the
+    /// bits of `x` (already at their place) over the LDS dword at `p`, whose
+    /// other bits `keep` holds.
+    ///
+    /// A compare-exchange loop, not a clear (`atomicAnd`) and a set
+    /// (`atomicOr`): two lanes writing the same byte must leave one of their
+    /// values, as the console's byte enables do, where a clear and a set can
+    /// leave their union (`0x55 | 0xAA`). Lanes writing other bytes of the
+    /// dword keep theirs either way. The loop goes round only when another
+    /// lane wrote the dword in between, which the console serializes too.
+    fn lds_write_bits(&mut self, p: V, x: V, keep: V) {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        let kept = self.s.m.bin(lp, Bin::And, old, keep);
+        let new = self.s.m.bin(lp, Bin::Or, kept, x);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
@@ -20188,7 +20281,7 @@ pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
 #[cfg(test)]
 mod walked_tests {
     use super::{
-        MAX_KNOWN, MAX_LDS_DWORDS, MAX_MESH_LDS_DWORDS, Walked, lds_fits, lds_limit,
+        MAX_KNOWN, MAX_LDS_DWORDS, MAX_MESH_LDS_DWORDS, Walked, lds_fits, lds_limit, lds_sink_dwords,
     };
     use crate::ir::Value;
     use std::collections::HashMap;
@@ -20275,5 +20368,21 @@ mod walked_tests {
         // nothing declared
         assert!(lds_fits(0, false));
         assert!(lds_fits(0, true));
+    }
+
+    /// The dword a dropped write is aimed at exists only where the program's
+    /// own LDS leaves the host room for one: a compute program declaring all
+    /// 32 KiB, or a mesh one all 28 KiB, has none, and its stores keep the
+    /// bounds guard ([`super::Lower::write_index`]).
+    #[test]
+    fn the_write_sink_is_one_dword_past_a_program_that_leaves_room() {
+        assert_eq!(lds_sink_dwords(0, false), None, "no group memory: no sink");
+        assert_eq!(lds_sink_dwords(128, false), Some(128), "the dword past 128");
+        assert_eq!(lds_sink_dwords(8191, false), Some(8191), "one short of 32 KiB");
+        assert_eq!(lds_sink_dwords(8192, false), None, "all of 32 KiB is taken");
+        assert_eq!(lds_sink_dwords(7167, true), Some(7167), "one short of 28 KiB");
+        assert_eq!(lds_sink_dwords(7168, true), None, "all of 28 KiB is taken");
+        // a mesh program's LDS may leave room a compute one's would not
+        assert_eq!(lds_sink_dwords(7168, false), Some(7168));
     }
 }

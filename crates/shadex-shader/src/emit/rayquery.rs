@@ -673,6 +673,7 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            wave_size: None,
         };
         (host, ops)
     }

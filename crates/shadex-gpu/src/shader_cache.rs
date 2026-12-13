@@ -414,6 +414,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        // Not part of the cache format (a test-only hint): a cost of nothing to lose.
+        wave_size: None,
     })
 }
 
@@ -491,6 +493,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            wave_size: None,
         }
     };
 

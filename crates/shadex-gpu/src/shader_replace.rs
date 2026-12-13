@@ -1394,6 +1394,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        // Filled from the translation below, which knows whether it asked for a
+        // host wave the adapter may be too narrow for.
+        wave_size: None,
     };
     for p in &native.layout {
         match p.root {
