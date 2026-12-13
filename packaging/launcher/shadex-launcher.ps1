@@ -1,11 +1,17 @@
-﻿# ShadeX Launcher - ventana visual (WPF, sin dependencias).
+﻿# ShadeX Launcher - ventana visual.
 #
-#   - Detecta el monitor y elige la salida y la escala del upscaler (nada fijo).
-#   - Detecta los juegos (game_scarlett_master.exe), deja elegirlos o anadir
-#     una carpeta a mano.
-#   - Guarda options.ini y game-dir.txt y arranca launch.ps1.
+# Disposicion tomada del panel de VODKA (launcher/src: shell.css + main.ts):
+#   barra lateral de 212 px con wordmark y pestanas de 42 px; lienzo con
+#   cabecera de pagina; barra inferior de 72 px con el estado a la izquierda y
+#   los botones a la derecha; barra de datos al pie de la pagina Play.
+# Paleta "ember" de VODKA (bg #0c0b0a, acento #f97316), radios 8/6 px.
 #
-# Lo abre "ShadeX Launcher.cmd" (que lo lanza con -STA, que WPF necesita).
+# Hace tres cosas:
+#   - detecta el monitor y elige salida + escala (nada fijo),
+#   - detecta los juegos (game_scarlett_master.exe) y deja elegirlos,
+#   - escribe options.ini y game-dir.txt y arranca launch.ps1.
+#
+# Lo abre "ShadeX Launcher.cmd", que lo lanza con -STA (WPF lo necesita).
 
 param([switch]$NoScan)
 
@@ -15,14 +21,14 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $bin  = $PSScriptRoot
 $here = Split-Path -Parent $bin
 if (-not (Test-Path (Join-Path $bin 'launch.ps1'))) {
-    # Ejecutado desde la carpeta del paquete, no desde bin.
     $here = $PSScriptRoot
-    $bin = Join-Path $here 'bin'
+    $bin  = Join-Path $here 'bin'
 }
 
 $optFile   = Join-Path $here 'options.ini'
 $gameFile  = Join-Path $here 'game-dir.txt'
 $gamesFile = Join-Path $here 'games.json'
+$logFile   = Join-Path $here 'logs\play.log'
 $titleExe  = 'game_scarlett_master.exe'
 
 # --------------------------------------------------------------- monitor ---
@@ -54,6 +60,13 @@ public static class ShadexDisplay {
     public static extern bool EnumDisplayDevices(string device, uint n, ref DISPLAY_DEVICE dd, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
+    public static string GpuName() {
+        try {
+            var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000");
+            var v = key == null ? null : key.GetValue("DriverDesc") as string;
+            return v ?? "";
+        } catch { return ""; }
+    }
     public static int[] DesktopSize() {
         var dd = new DISPLAY_DEVICE(); dd.cb = Marshal.SizeOf(dd);
         for (uint i = 0; EnumDisplayDevices(null, i, ref dd, 1); i++) {
@@ -67,7 +80,7 @@ public static class ShadexDisplay {
         return new int[0];
     }
 }
-'@
+'@ -ReferencedAssemblies 'System', 'System.Core' -ErrorAction SilentlyContinue
 
 function Get-Monitor {
     try {
@@ -80,7 +93,7 @@ function Get-Monitor {
     return $null
 }
 
-# Los tamanos y las escalas que el motor acepta (no admite otros).
+# Lo que el motor acepta: sus tamanos de salida y sus escalas de upscaler.
 $engineSizes = @(
     @{ W = 3840; H = 2160; Text = '3840x2160' },
     @{ W = 5120; H = 1440; Text = '5120x1440' },
@@ -104,7 +117,11 @@ function Select-OutputSize($monitor) {
     foreach ($s in $engineSizes) { if ($s.W -eq $monitor.Width -and $s.H -eq $monitor.Height) { return $s } }
     $pixels = $monitor.Width * $monitor.Height
     $best = $null
-    foreach ($s in $engineSizes) { if (($s.W * $s.H) -le $pixels -and (-not $best -or ($s.W * $s.H) -gt ($best.W * $best.H))) { $best = $s } }
+    foreach ($s in $engineSizes) {
+        if (($s.W * $s.H) -le $pixels) {
+            if (-not $best -or ($s.W * $s.H) -gt ($best.W * $best.H)) { $best = $s }
+        }
+    }
     if ($best) { return $best }
     return $engineSizes[7]
 }
@@ -113,14 +130,12 @@ function Select-Scale($out) {
     $low, $high = 2.2e6, 3.8e6
     $picked = $null
     foreach ($s in $scaleChoices) {
-        $px = ($out.W * $s.Value) * ($out.H * $s.Value)
-        if ($px -ge $low) { $picked = $s; break }
+        if ((($out.W * $s.Value) * ($out.H * $s.Value)) -ge $low) { $picked = $s; break }
     }
     if (-not $picked) { $picked = $scaleChoices[-1] }
     $fits = $null
     foreach ($s in $scaleChoices) {
-        $px = ($out.W * $s.Value) * ($out.H * $s.Value)
-        if ($px -le $high) { $fits = $s; break }
+        if ((($out.W * $s.Value) * ($out.H * $s.Value)) -le $high) { $fits = $s; break }
     }
     if ($fits) { $picked = $fits }
     return $picked
@@ -136,7 +151,7 @@ function Get-RenderSize($out, $scale) {
 function Get-GameName([string]$dir) {
     $leaf = Split-Path -Leaf $dir
     if ($leaf -match '^(_game|bin|game|runtime|content)$') {
-        $dir = Split-Path -Parent $dir
+        $dir  = Split-Path -Parent $dir
         $leaf = Split-Path -Leaf $dir
     }
     return $leaf
@@ -151,7 +166,6 @@ function Find-Games {
         'C:\Program Files', 'C:\Program Files (x86)',
         'D:\Games', 'E:\Games', 'F:\Games', 'D:\', 'E:\'
     )
-    # Bibliotecas de Steam, si estan.
     $vdf = 'C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf'
     if (Test-Path -LiteralPath $vdf) {
         foreach ($m in Select-String -LiteralPath $vdf -Pattern '"path"\s+"([^"]+)"' -AllMatches) {
@@ -170,15 +184,10 @@ function Find-Games {
                 $dir = $h.Directory.FullName
                 $k = $dir.ToLowerInvariant()
                 if ($found.ContainsKey($k)) { continue }
-                $found[$k] = [pscustomobject]@{
-                    Name = (Get-GameName $dir)
-                    Path = $dir
-                    Exe  = $h.FullName
-                }
+                $found[$k] = [pscustomobject]@{ Name = (Get-GameName $dir); Path = $dir; Exe = $h.FullName }
             }
         } catch { }
     }
-    # Los ya conocidos, aunque hoy no esten en las carpetas buscadas.
     if (Test-Path -LiteralPath $gamesFile) {
         try {
             $saved = Get-Content -LiteralPath $gamesFile -Raw | ConvertFrom-Json
@@ -218,7 +227,7 @@ function Read-Options {
 
 function Write-Options($o) {
     $text = @"
-; ShadeX Series X - 12 GB real. Cap 30. Look Quality intact.
+; ShadeX Series X - 12 GB real. Cap 30.
 ; Escrito por el lanzador visual (tambien se puede editar a mano).
 
 frame_rate = $($o.frame_rate)
@@ -242,7 +251,7 @@ upscaler_mode = $($o.upscaler_mode)
 }
 
 function Write-Games {
-    if (-not $script:games -or $script:games.Count -eq 0) { return }
+    if (-not $script:games -or @($script:games).Count -eq 0) { return }
     $list = @($script:games | Select-Object Name, Path)
     Set-Content -LiteralPath $gamesFile -Value ($list | ConvertTo-Json -Depth 3) -Encoding utf8
 }
@@ -263,255 +272,682 @@ $script:games  = @()
 $script:chosen = $current
 if (-not $NoScan) { $script:games = @(Find-Games) }
 
+$gpuName = ''
+try { $gpuName = [ShadexDisplay]::GpuName() } catch { }
+
+function Format-Bytes($mb) {
+    if ($mb -ge 1024) { return ('{0:N0} GB' -f ($mb / 1024)) }
+    return ('{0:N0} MB' -f $mb)
+}
+
 # ------------------------------------------------------------------ XAML ---
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ShadeX Launcher" Height="660" Width="1020"
+        Title="SHADEX" Height="720" Width="1180"
         WindowStartupLocation="CenterScreen" WindowStyle="None" AllowsTransparency="True"
-        Background="Transparent" ResizeMode="NoResize" FontFamily="Segoe UI">
+        Background="Transparent" ResizeMode="CanResizeWithGrip" MinWidth="960" MinHeight="620"
+        FontFamily="Segoe UI" UseLayoutRounding="True">
   <Window.Resources>
-    <SolidColorBrush x:Key="Panel" Color="#141A22"/>
-    <SolidColorBrush x:Key="Line" Color="#222C38"/>
-    <SolidColorBrush x:Key="Muted" Color="#7C8A9A"/>
+    <SolidColorBrush x:Key="Bg" Color="#0C0B0A"/>
+    <SolidColorBrush x:Key="Elevated" Color="#141210"/>
+    <SolidColorBrush x:Key="Surface" Color="#1C1917"/>
+    <SolidColorBrush x:Key="SurfaceHover" Color="#26221F"/>
+    <SolidColorBrush x:Key="Border" Color="#2A2522"/>
+    <SolidColorBrush x:Key="BorderStrong" Color="#433B35"/>
+    <SolidColorBrush x:Key="Fg" Color="#F5F2EE"/>
+    <SolidColorBrush x:Key="FgMuted" Color="#A89F96"/>
+    <SolidColorBrush x:Key="FgSubtle" Color="#736A62"/>
+    <SolidColorBrush x:Key="Accent" Color="#F97316"/>
+    <SolidColorBrush x:Key="AccentFg" Color="#140900"/>
+    <SolidColorBrush x:Key="Ok" Color="#4ADE80"/>
+    <SolidColorBrush x:Key="Warn" Color="#FBBF24"/>
+    <SolidColorBrush x:Key="Danger" Color="#F87171"/>
+
     <Style TargetType="TextBlock">
-      <Setter Property="Foreground" Value="#E8EEF5"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
     </Style>
-    <Style x:Key="Label" TargetType="TextBlock">
-      <Setter Property="Foreground" Value="#7C8A9A"/>
-      <Setter Property="FontSize" Value="11"/>
+    <Style x:Key="Whisper" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource FgSubtle}"/>
+      <Setter Property="FontSize" Value="11.5"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
-    <Style x:Key="Field" TargetType="TextBlock">
-      <Setter Property="Foreground" Value="#E8EEF5"/>
-      <Setter Property="FontSize" Value="14"/>
-      <Setter Property="Margin" Value="0,3,0,0"/>
+    <Style x:Key="Muted" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource FgMuted}"/>
+      <Setter Property="FontSize" Value="13"/>
     </Style>
+    <Style x:Key="SectionTitle" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource FgSubtle}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+    </Style>
+    <Style x:Key="Value" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="Fact" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource FgMuted}"/>
+      <Setter Property="FontSize" Value="12.5"/>
+    </Style>
+
+    <!-- palabra de marca: italica, negra, mayusculas (como VODKA) -->
+    <Style x:Key="Wordmark" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="30"/>
+      <Setter Property="FontWeight" Value="Black"/>
+      <Setter Property="FontStyle" Value="Italic"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
+    </Style>
+
+    <!-- pestana de la barra lateral: 42 px, icono + texto -->
+    <Style x:Key="NavToggle" TargetType="ToggleButton">
+      <Setter Property="Height" Value="42"/>
+      <Setter Property="Foreground" Value="{StaticResource FgMuted}"/>
+      <Setter Property="FontSize" Value="14.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="HorizontalContentAlignment" Value="Left"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="b" Background="Transparent" CornerRadius="8" Padding="12,0">
+              <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource Surface}"/>
+                <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource Surface}"/>
+                <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="Ghost" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{StaticResource FgMuted}"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Height" Value="40"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource Surface}"/>
+                <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="Outlined" TargetType="Button">
+      <Setter Property="Background" Value="{StaticResource Surface}"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource SurfaceHover}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Play: relleno del acento, como el boton del panel de VODKA -->
+    <Style x:Key="Play" TargetType="Button">
+      <Setter Property="Foreground" Value="{StaticResource AccentFg}"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Height" Value="44"/>
+      <Setter Property="Padding" Value="26,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{StaticResource Accent}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="#FF8A2B"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="b" Property="Background" Value="#E5650C"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="b" Property="Opacity" Value="0.4"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="WinButton" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{StaticResource FgSubtle}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Width" Value="40"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{StaticResource Surface}"/>
+                <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ComboBox">
+      <Setter Property="Background" Value="{StaticResource Surface}"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Border}"/>
+      <Setter Property="Padding" Value="10,6"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Height" Value="34"/>
+    </Style>
+
     <Style TargetType="ListBox">
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
     </Style>
     <Style TargetType="ListBoxItem">
-      <Setter Property="Padding" Value="12,10"/>
+      <Setter Property="Padding" Value="14,12"/>
       <Setter Property="Margin" Value="0,0,0,6"/>
-      <Setter Property="Background" Value="#10151C"/>
+      <Setter Property="Background" Value="{StaticResource Elevated}"/>
       <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="ListBoxItem">
             <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="8"
-                    BorderThickness="1" BorderBrush="#1B232D" Padding="{TemplateBinding Padding}">
+                    BorderThickness="1" BorderBrush="{StaticResource Border}" Padding="{TemplateBinding Padding}">
               <ContentPresenter/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="b" Property="Background" Value="#18202A"/>
+                <Setter TargetName="b" Property="Background" Value="{StaticResource Surface}"/>
               </Trigger>
               <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="b" Property="Background" Value="#15251F"/>
-                <Setter TargetName="b" Property="BorderBrush" Value="#3DDC97"/>
+                <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Accent}"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style TargetType="ComboBox">
-      <Setter Property="Background" Value="#10151C"/>
-      <Setter Property="Foreground" Value="#E8EEF5"/>
-      <Setter Property="BorderBrush" Value="#222C38"/>
-      <Setter Property="Padding" Value="8,5"/>
-      <Setter Property="FontSize" Value="13"/>
-    </Style>
-    <Style x:Key="Ghost" TargetType="Button">
-      <Setter Property="Background" Value="#10151C"/>
-      <Setter Property="Foreground" Value="#C9D4E0"/>
-      <Setter Property="BorderBrush" Value="#222C38"/>
+
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="{StaticResource Elevated}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Border}"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="10,6"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="FontSize" Value="12"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="b" Property="Background" Value="#18202A"/>
-                <Setter TargetName="b" Property="BorderBrush" Value="#3DDC97"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-    <Style x:Key="Play" TargetType="Button">
-      <Setter Property="Foreground" Value="#07110D"/>
-      <Setter Property="FontSize" Value="17"/>
-      <Setter Property="FontWeight" Value="Bold"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="b" CornerRadius="10" Padding="18,13">
-              <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                  <GradientStop Color="#4BE3A4" Offset="0"/>
-                  <GradientStop Color="#2FC98A" Offset="1"/>
-                </LinearGradientBrush>
-              </Border.Background>
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="b" Property="Opacity" Value="0.88"/>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="b" Property="Opacity" Value="0.72"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="18,16"/>
     </Style>
   </Window.Resources>
 
-  <Border CornerRadius="14" Background="#0B0E13" BorderBrush="#1D2632" BorderThickness="1">
+  <Border Background="{StaticResource Bg}" BorderBrush="{StaticResource Border}" BorderThickness="1" CornerRadius="10">
     <Grid>
       <Grid.RowDefinitions>
-        <RowDefinition Height="64"/>
+        <RowDefinition Height="34"/>
         <RowDefinition Height="*"/>
-        <RowDefinition Height="36"/>
+        <RowDefinition Height="72"/>
       </Grid.RowDefinitions>
 
+      <!-- barra de titulo: solo arrastre y botones de ventana -->
       <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent">
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="22,0,0,0">
-          <Border Width="26" Height="26" CornerRadius="7" Background="#3DDC97" VerticalAlignment="Center">
-            <TextBlock Text="S" Foreground="#07110D" FontWeight="Bold" FontSize="15"
-                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-          </Border>
-          <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-            <TextBlock Text="ShadeX" FontSize="17" FontWeight="Bold"/>
-            <TextBlock x:Name="VersionText" Text="Launcher" FontSize="10" Foreground="#7C8A9A"/>
-          </StackPanel>
+        <TextBlock Text="SHADEX LAUNCHER" Foreground="{StaticResource FgSubtle}" FontSize="10" FontWeight="Bold"
+                   VerticalAlignment="Center" Margin="16,0,0,0"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+          <Button x:Name="MinButton" Content="&#x2013;" Style="{StaticResource WinButton}"/>
+          <Button x:Name="CloseButton" Content="&#x2715;" Style="{StaticResource WinButton}"/>
         </StackPanel>
-        <Button x:Name="CloseButton" Content="&#x2715;" HorizontalAlignment="Right" VerticalAlignment="Center"
-                Margin="0,0,16,0" Width="30" Height="30" FontSize="13" Style="{StaticResource Ghost}"/>
       </Grid>
 
-      <Grid Grid.Row="1" Margin="22,0,22,0">
+      <Grid Grid.Row="1">
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="360"/>
-          <ColumnDefinition Width="22"/>
+          <ColumnDefinition Width="212"/>
           <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
 
-        <Grid Grid.Column="0">
+        <!-- barra lateral -->
+        <Grid Grid.Column="0" Margin="12,0,12,14">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
-          <DockPanel Grid.Row="0" Margin="0,0,0,10">
-            <TextBlock Text="JUEGOS DETECTADOS" Style="{StaticResource Label}" VerticalAlignment="Center"/>
-            <TextBlock x:Name="CountText" Text="" HorizontalAlignment="Right" Style="{StaticResource Label}"
-                       DockPanel.Dock="Right"/>
-          </DockPanel>
-          <Grid Grid.Row="1">
-            <ListBox x:Name="GamesList">
-              <ListBox.ItemTemplate>
-                <DataTemplate>
-                  <StackPanel>
-                    <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold"/>
-                    <TextBlock Text="{Binding Path}" FontSize="10" Foreground="#7C8A9A"
-                               TextTrimming="CharacterEllipsis"/>
-                  </StackPanel>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-            <TextBlock x:Name="NoGames" Text="Ninguno detectado. Anade la carpeta del juego."
-                       TextWrapping="Wrap" Foreground="#7C8A9A" FontSize="12" Margin="4,8,8,0"
-                       Visibility="Collapsed"/>
-          </Grid>
-          <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
-            <Button x:Name="AddFolderButton" Content="+ Anadir carpeta" Style="{StaticResource Ghost}"/>
-            <Button x:Name="RescanButton" Content="Buscar otra vez" Style="{StaticResource Ghost}" Margin="8,0,0,0"/>
+
+          <StackPanel Grid.Row="0" Margin="10,4,10,26">
+            <TextBlock x:Name="Wordmark" Text="SHADEX" Style="{StaticResource Wordmark}"/>
+            <Border Background="{StaticResource Surface}" CornerRadius="4" Padding="7,2" HorizontalAlignment="Left" Margin="1,7,0,0">
+              <TextBlock x:Name="WordmarkBy" Text="by LarpCity" Foreground="{StaticResource FgMuted}"
+                         FontSize="10.5" FontWeight="Bold"/>
+            </Border>
+          </StackPanel>
+
+          <StackPanel Grid.Row="1">
+            <ToggleButton x:Name="NavPlay" Style="{StaticResource NavToggle}">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#x25B6;" FontSize="12" Width="17" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <TextBlock Text="Jugar" Margin="12,0,0,0" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+              </StackPanel>
+            </ToggleButton>
+            <ToggleButton x:Name="NavGames" Style="{StaticResource NavToggle}" Margin="0,2,0,0">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#x25A6;" FontSize="12" Width="17" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <TextBlock Text="Juegos" Margin="12,0,0,0" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <Border Background="{StaticResource SurfaceHover}" CornerRadius="9" Padding="7,0" Margin="10,0,0,0"
+                        VerticalAlignment="Center">
+                  <TextBlock x:Name="GamesBadge" Text="0" FontSize="11" FontWeight="Bold"
+                             Foreground="{StaticResource FgMuted}"/>
+                </Border>
+              </StackPanel>
+            </ToggleButton>
+            <ToggleButton x:Name="NavScreen" Style="{StaticResource NavToggle}" Margin="0,2,0,0">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#x25A3;" FontSize="12" Width="17" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <TextBlock Text="Pantalla" Margin="12,0,0,0" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+              </StackPanel>
+            </ToggleButton>
+            <ToggleButton x:Name="NavSettings" Style="{StaticResource NavToggle}" Margin="0,2,0,0">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#x2699;" FontSize="13" Width="17" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <TextBlock Text="Ajustes" Margin="12,0,0,0" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+              </StackPanel>
+            </ToggleButton>
+            <ToggleButton x:Name="NavConsole" Style="{StaticResource NavToggle}" Margin="0,2,0,0">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="&#x25A4;" FontSize="12" Width="17" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                <TextBlock Text="Registro" Margin="12,0,0,0" VerticalAlignment="Center"
+                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+              </StackPanel>
+            </ToggleButton>
+          </StackPanel>
+
+          <StackPanel Grid.Row="2">
+            <Button x:Name="FolderButton" Style="{StaticResource Ghost}" HorizontalContentAlignment="Left"
+                    Content="Abrir carpeta del paquete" FontSize="12.5"/>
+            <Border Background="{StaticResource Surface}" CornerRadius="6" Padding="10,8" Margin="0,6,0,0">
+              <StackPanel>
+                <TextBlock x:Name="VersionLabel" Text="v1.0.31" FontSize="13" FontWeight="Bold"/>
+                <TextBlock x:Name="VersionSub" Text="Series X PC" Style="{StaticResource Whisper}" Margin="0,2,0,0"/>
+              </StackPanel>
+            </Border>
           </StackPanel>
         </Grid>
 
-        <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
-          <StackPanel>
-            <TextBlock Text="PANTALLA" Style="{StaticResource Label}" Margin="0,0,0,8"/>
+        <!-- lienzo -->
+        <Border Grid.Column="1" Background="{StaticResource Elevated}" CornerRadius="10,0,0,0">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
 
-            <Border Background="{StaticResource Panel}" CornerRadius="10" BorderBrush="{StaticResource Line}"
-                    BorderThickness="1" Padding="14,12">
-              <StackPanel>
-                <Grid>
-                  <TextBlock Text="Monitor detectado" Style="{StaticResource Label}"/>
-                  <TextBlock Text="AUTO" HorizontalAlignment="Right" FontSize="10" FontWeight="Bold"
-                             Foreground="#3DDC97"/>
-                </Grid>
-                <TextBlock x:Name="MonitorText" Text="-" Style="{StaticResource Field}"/>
-                <Grid Margin="0,10,0,0">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0">
-                    <TextBlock Text="Salida" Style="{StaticResource Label}"/>
-                    <TextBlock x:Name="OutputText" Text="-" Style="{StaticResource Field}"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="1">
-                    <TextBlock Text="Render interno" Style="{StaticResource Label}"/>
-                    <TextBlock x:Name="RenderText" Text="-" Style="{StaticResource Field}"/>
-                  </StackPanel>
-                </Grid>
-                <TextBlock x:Name="ScaleText" Text="-" Style="{StaticResource Label}" Margin="0,10,0,0"
-                           TextWrapping="Wrap"/>
-              </StackPanel>
-            </Border>
+            <StackPanel Grid.Row="0" Margin="28,24,28,14">
+              <TextBlock x:Name="PageTitle" Text="Jugar" FontSize="30" FontWeight="ExtraBold"/>
+              <TextBlock x:Name="PageMeta" Text="" Style="{StaticResource Muted}" Margin="0,4,0,0"/>
+            </StackPanel>
 
-            <TextBlock Text="RENDIMIENTO" Style="{StaticResource Label}" Margin="0,18,0,8"/>
+            <Grid Grid.Row="1" Margin="28,0,28,20">
 
-            <Border Background="{StaticResource Panel}" CornerRadius="10" BorderBrush="{StaticResource Line}"
-                    BorderThickness="1" Padding="14,12">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
+              <!-- PLAY -->
+              <Grid x:Name="PanePlay">
                 <Grid.RowDefinitions>
                   <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="*"/>
                   <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
-                <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,10,0">
-                  <TextBlock Text="Limite de FPS" Style="{StaticResource Label}"/>
-                  <ComboBox x:Name="FpsBox" Margin="0,5,0,0"/>
-                </StackPanel>
-                <StackPanel Grid.Row="0" Grid.Column="1">
-                  <TextBlock Text="Procesadores" Style="{StaticResource Label}"/>
-                  <ComboBox x:Name="CoresBox" Margin="0,5,0,0"/>
-                </StackPanel>
-                <CheckBox x:Name="IntroBox" Grid.Row="1" Grid.ColumnSpan="2"
-                          Content="Mostrar los videos de intro" Foreground="#C9D4E0" FontSize="12"
-                          Margin="0,14,0,0"/>
-              </Grid>
-            </Border>
 
-            <Button x:Name="PlayButton" Content="JUGAR" Style="{StaticResource Play}" Margin="0,20,0,0"/>
-            <TextBlock x:Name="StatusText" Text="" Foreground="#7C8A9A" FontSize="11"
-                       Margin="2,10,0,0" TextWrapping="Wrap"/>
-          </StackPanel>
-        </ScrollViewer>
+                <Border Grid.Row="0" Style="{StaticResource Card}" Margin="0,0,0,14">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                      <TextBlock Text="FOTOGRAMAS" Style="{StaticResource SectionTitle}"/>
+                      <TextBlock x:Name="StatFps" Text="&#x2014;" FontSize="34" FontWeight="ExtraBold" Margin="0,2,0,0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1">
+                      <TextBlock Text="TIEMPO DE CUADRO" Style="{StaticResource SectionTitle}"/>
+                      <TextBlock x:Name="StatMs" Text="&#x2014;" FontSize="34" FontWeight="ExtraBold" Margin="0,2,0,0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="SESION" Style="{StaticResource SectionTitle}"/>
+                      <TextBlock x:Name="StatSession" Text="00:00" FontSize="34" FontWeight="ExtraBold" Margin="0,2,0,0"/>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                  <StackPanel>
+                    <Border Style="{StaticResource Card}">
+                      <StackPanel>
+                        <Grid Margin="0,0,0,14">
+                          <TextBlock Text="Ajustes rapidos" FontSize="15" FontWeight="Bold"/>
+                          <Button x:Name="AllSettingsButton" Content="Todos los ajustes" Style="{StaticResource Ghost}"
+                                  HorizontalAlignment="Right" Height="26" FontSize="12.5" Foreground="#F97316"/>
+                        </Grid>
+
+                        <Grid Margin="0,0,0,10">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="190"/>
+                            <ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Grid.Column="0">
+                            <TextBlock Text="Monitor" Style="{StaticResource Value}"/>
+                            <TextBlock Text="detectado al abrir" Style="{StaticResource Whisper}"/>
+                          </StackPanel>
+                          <TextBlock x:Name="QuickMonitor" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
+                                     VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
+
+                        <Grid Margin="0,10">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="190"/>
+                            <ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Grid.Column="0">
+                            <TextBlock Text="Salida" Style="{StaticResource Value}"/>
+                            <TextBlock Text="lo que presenta" Style="{StaticResource Whisper}"/>
+                          </StackPanel>
+                          <TextBlock x:Name="QuickOutput" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
+                                     VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
+
+                        <Grid Margin="0,10">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="190"/>
+                            <ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Grid.Column="0">
+                            <TextBlock Text="Render interno" Style="{StaticResource Value}"/>
+                            <TextBlock Text="antes del upscaler" Style="{StaticResource Whisper}"/>
+                          </StackPanel>
+                          <TextBlock x:Name="QuickRender" Grid.Column="1" Text="&#x2014;" Style="{StaticResource Fact}"
+                                     VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
+
+                        <Grid Margin="0,10">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="190"/>
+                            <ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Grid.Column="0">
+                            <TextBlock Text="Iluminacion" Style="{StaticResource Value}"/>
+                            <TextBlock Text="Ray Traced Global Illumination" Style="{StaticResource Whisper}"/>
+                          </StackPanel>
+                          <TextBlock Grid.Column="1" Text="high (se mantiene; ultra hacia artefactos)"
+                                     Style="{StaticResource Fact}" VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource Border}" Margin="0,4"/>
+
+                        <Grid Margin="0,10,0,0">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="190"/>
+                            <ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <StackPanel Grid.Column="0">
+                            <TextBlock Text="Limite" Style="{StaticResource Value}"/>
+                            <TextBlock Text="tope de fotogramas" Style="{StaticResource Whisper}"/>
+                          </StackPanel>
+                          <TextBlock x:Name="QuickCap" Grid.Column="1" Text="30" Style="{StaticResource Fact}"
+                                     VerticalAlignment="Center"/>
+                        </Grid>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </ScrollViewer>
+
+                <Border Grid.Row="2" Background="Transparent" BorderThickness="0,1,0,0"
+                        BorderBrush="{StaticResource Border}" Padding="0,14,0,0" Margin="0,14,0,0">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="FactGpu" Text="GPU" Style="{StaticResource Fact}" VerticalAlignment="Center"/>
+                    <TextBlock Text="   &#xB7;   " Foreground="{StaticResource FgSubtle}" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="FactGame" Text="Sin juego" Style="{StaticResource Fact}" VerticalAlignment="Center"/>
+                    <TextBlock Text="   &#xB7;   " Foreground="{StaticResource FgSubtle}" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="FactScreen" Text="Pantalla" Style="{StaticResource Fact}" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Border>
+              </Grid>
+
+              <!-- JUEGOS -->
+              <Grid x:Name="PaneGames" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="*"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="Se busca game_scarlett_master.exe en el Escritorio, Documentos, C:\Games, C:\XboxGames, Program Files, otras unidades y las bibliotecas de Steam."
+                           Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+                <Grid Grid.Row="1">
+                  <ListBox x:Name="GamesList">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate>
+                        <StackPanel>
+                          <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="Bold"/>
+                          <TextBlock Text="{Binding Path}" FontSize="11.5" Foreground="#A89F96"
+                                     TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                        </StackPanel>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                  <TextBlock x:Name="NoGames" Text="Ninguno detectado todavia. Anade la carpeta del juego."
+                             TextWrapping="Wrap" Foreground="#736A62" FontSize="13" Visibility="Collapsed"/>
+                </Grid>
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,14,0,0">
+                  <Button x:Name="AddFolderButton" Content="Anadir carpeta" Style="{StaticResource Outlined}"/>
+                  <Button x:Name="RescanButton" Content="Buscar otra vez" Style="{StaticResource Outlined}" Margin="8,0,0,0"/>
+                </StackPanel>
+              </Grid>
+
+              <!-- PANTALLA -->
+              <ScrollViewer x:Name="PaneScreen" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                  <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                      <Grid>
+                        <TextBlock Text="Monitor" FontSize="15" FontWeight="Bold"/>
+                        <Border Background="#2A1A0E" CornerRadius="4" Padding="7,2" HorizontalAlignment="Right">
+                          <TextBlock Text="AUTO" Foreground="#F97316" FontSize="10" FontWeight="Bold"/>
+                        </Border>
+                      </Grid>
+                      <TextBlock x:Name="ScreenMonitor" Text="&#x2014;" FontSize="22" FontWeight="Bold" Margin="0,8,0,0"/>
+                      <TextBlock Text="Se lee del driver al abrir el lanzador. No hay tamano fijo: la salida y la escala salen de aqui."
+                                 Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                    </StackPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                      <TextBlock Text="Lo que se le pide al motor" FontSize="15" FontWeight="Bold"/>
+                      <Grid Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="*"/>
+                          <ColumnDefinition Width="*"/>
+                          <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                          <TextBlock Text="SALIDA" Style="{StaticResource SectionTitle}"/>
+                          <TextBlock x:Name="ScreenOutput" Text="&#x2014;" FontSize="19" FontWeight="Bold" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                          <TextBlock Text="RENDER" Style="{StaticResource SectionTitle}"/>
+                          <TextBlock x:Name="ScreenRender" Text="&#x2014;" FontSize="19" FontWeight="Bold" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                          <TextBlock Text="ESCALA" Style="{StaticResource SectionTitle}"/>
+                          <TextBlock x:Name="ScreenScale" Text="&#x2014;" FontSize="19" FontWeight="Bold" Margin="0,3,0,0"/>
+                        </StackPanel>
+                      </Grid>
+                      <TextBlock x:Name="ScreenWhy" Text="" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,14,0,0"/>
+                    </StackPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                      <TextBlock Text="A mano" FontSize="15" FontWeight="Bold"/>
+                      <TextBlock Text="auto es lo recomendado. Un valor fijo solo se usa si lo eliges aqui."
+                                 Style="{StaticResource Muted}" Margin="0,4,0,12"/>
+                      <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="170"/>
+                          <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Salida" Style="{StaticResource Value}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="MonitorBox" Grid.Column="1" HorizontalAlignment="Left" MinWidth="230"/>
+                      </Grid>
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="170"/>
+                          <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Escala del upscaler" Style="{StaticResource Value}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="ScaleBox" Grid.Column="1" HorizontalAlignment="Left" MinWidth="230"/>
+                      </Grid>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </ScrollViewer>
+
+              <!-- AJUSTES -->
+              <ScrollViewer x:Name="PaneSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                  <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                      <TextBlock Text="Rendimiento" FontSize="15" FontWeight="Bold"/>
+                      <Grid Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="170"/>
+                          <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Limite de FPS" Style="{StaticResource Value}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="FpsBox" Grid.Column="1" HorizontalAlignment="Left" MinWidth="200"/>
+                      </Grid>
+                      <Grid Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="170"/>
+                          <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Procesadores" Style="{StaticResource Value}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="CoresBox" Grid.Column="1" HorizontalAlignment="Left" MinWidth="200"/>
+                      </Grid>
+                      <TextBlock Text="free = todos los procesadores para el titulo; fast = los mejores nucleos; title = las mascaras de la consola."
+                                 Style="{StaticResource Whisper}" TextWrapping="Wrap" Margin="0,10,0,0"/>
+                    </StackPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                    <StackPanel>
+                      <TextBlock Text="Arranque" FontSize="15" FontWeight="Bold"/>
+                      <CheckBox x:Name="IntroBox" Content="Mostrar los videos de intro" Foreground="#F5F2EE"
+                                FontSize="13" Margin="0,12,0,0"/>
+                    </StackPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                      <TextBlock Text="Archivos" FontSize="15" FontWeight="Bold"/>
+                      <TextBlock x:Name="OptionsPath" Text="" Style="{StaticResource Whisper}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                      <Button x:Name="OpenOptionsButton" Content="Abrir options.ini" Style="{StaticResource Outlined}"
+                              HorizontalAlignment="Left" Margin="0,12,0,0"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </ScrollViewer>
+
+              <!-- REGISTRO -->
+              <Grid x:Name="PaneConsole" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Grid Grid.Row="0" Margin="0,0,0,10">
+                  <TextBlock Text="Ultimas lineas de logs\play.log" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
+                  <Button x:Name="RefreshLogButton" Content="Actualizar" Style="{StaticResource Outlined}"
+                          HorizontalAlignment="Right"/>
+                </Grid>
+                <Border Grid.Row="1" Background="#0A0908" CornerRadius="8" BorderBrush="{StaticResource Border}"
+                        BorderThickness="1" Padding="4">
+                  <TextBox x:Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
+                           Foreground="#A89F96" FontFamily="Consolas" FontSize="11.5"
+                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                           TextWrapping="NoWrap" AcceptsReturn="True"/>
+                </Border>
+              </Grid>
+            </Grid>
+          </Grid>
+        </Border>
       </Grid>
 
-      <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="#1B232D" Background="#0C1015">
-        <TextBlock x:Name="FooterText" Text="" Foreground="#6C7A8A" FontSize="10"
-                   VerticalAlignment="Center" Margin="22,0,22,0" TextTrimming="CharacterEllipsis"/>
+      <!-- barra inferior: estado a la izquierda, botones a la derecha -->
+      <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Border}">
+        <Grid Margin="24,0,18,0">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="{StaticResource Ok}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="StatusText" Text="Iniciando..." Style="{StaticResource Muted}" Margin="10,0,0,0"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Button x:Name="ConsoleButton" Content="Ver registro" Style="{StaticResource Ghost}"/>
+            <Button x:Name="PlayButton" Content="Jugar" Style="{StaticResource Play}" Margin="8,0,0,0"/>
+          </StackPanel>
+        </Grid>
       </Border>
     </Grid>
   </Border>
@@ -521,54 +957,115 @@ if (-not $NoScan) { $script:games = @(Find-Games) }
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $win = [Windows.Markup.XamlReader]::Load($reader)
 
-$gamesList  = $win.FindName('GamesList')
-$countText  = $win.FindName('CountText')
-$noGames    = $win.FindName('NoGames')
-$monitorT   = $win.FindName('MonitorText')
-$outputT    = $win.FindName('OutputText')
-$renderT    = $win.FindName('RenderText')
-$scaleT     = $win.FindName('ScaleText')
-$fpsBox     = $win.FindName('FpsBox')
-$coresBox   = $win.FindName('CoresBox')
-$introBox   = $win.FindName('IntroBox')
-$playButton = $win.FindName('PlayButton')
-$statusT    = $win.FindName('StatusText')
-$footerT    = $win.FindName('FooterText')
-$titleBar   = $win.FindName('TitleBar')
-$rescanBtn  = $win.FindName('RescanButton')
-$addBtn     = $win.FindName('AddFolderButton')
-$closeBtn   = $win.FindName('CloseButton')
-$versionT   = $win.FindName('VersionText')
+$el = { param($n) $win.FindName($n) }
+
+$navPlay     = & $el 'NavPlay'
+$navGames    = & $el 'NavGames'
+$navScreen   = & $el 'NavScreen'
+$navSettings = & $el 'NavSettings'
+$navConsole  = & $el 'NavConsole'
+$panePlay    = & $el 'PanePlay'
+$paneGames   = & $el 'PaneGames'
+$paneScreen  = & $el 'PaneScreen'
+$paneSetting = & $el 'PaneSettings'
+$paneConsole = & $el 'PaneConsole'
+$pageTitle   = & $el 'PageTitle'
+$pageMeta    = & $el 'PageMeta'
+$statusText  = & $el 'StatusText'
+$statusDot   = & $el 'StatusDot'
+$playButton  = & $el 'PlayButton'
+$gamesList   = & $el 'GamesList'
+$noGames     = & $el 'NoGames'
+$gamesBadge  = & $el 'GamesBadge'
+$fpsBox      = & $el 'FpsBox'
+$coresBox    = & $el 'CoresBox'
+$introBox    = & $el 'IntroBox'
+$monitorBox  = & $el 'MonitorBox'
+$scaleBox    = & $el 'ScaleBox'
+$logBox      = & $el 'LogBox'
+$titleBar    = & $el 'TitleBar'
+$wordmark    = & $el 'Wordmark'
+$wordmarkBy  = & $el 'WordmarkBy'
+$versionLbl  = & $el 'VersionLabel'
+$versionSub  = & $el 'VersionSub'
 
 $buildTxt = Join-Path $here 'BUILD.txt'
-if (Test-Path -LiteralPath $buildTxt) { $v = (Get-Content -LiteralPath $buildTxt -TotalCount 1).Trim(); $versionT.Text = ($v -split '\s+-\s+')[0] }
-
-if ($monitor) {
-    $monitorT.Text = "$($monitor.Width) x $($monitor.Height)   -   $($monitor.Hz) Hz"
-} else {
-    $monitorT.Text = 'no se pudo leer; se usa 1920x1080'
+if (Test-Path -LiteralPath $buildTxt) {
+    $v = (Get-Content -LiteralPath $buildTxt -TotalCount 1).Trim()
+    $versionLbl.Text = ($v -split '\s+-\s+')[0]
 }
-$outputT.Text = $outSize.Text
-$renderT.Text = "$($render[0]) x $($render[1])"
-$scaleT.Text  = "DLSS $($outScale.Text): los pixeles llegan 1:1 al panel, sin doble escalado."
+$versionSub.Text = if ($monitor) { "Serie X - $($monitor.Width)x$($monitor.Height)" } else { 'Serie X PC' }
 
-$footerT.Text = (
-    "Salida {0} ({1:N1} MP)  |  render {2}x{3} ({4:N1} MP)  |  {5}  |  GI Ray Traced en high" -f
-    $outSize.Text, ($outSize.W * $outSize.H / 1e6), $render[0], $render[1],
-    ($render[0] * $render[1] / 1e6), $outScale.Text
+# Textos de la pantalla.
+$monitorLine = if ($monitor) { "$($monitor.Width) x $($monitor.Height)  -  $($monitor.Hz) Hz" } else { 'no se pudo leer' }
+(& $el 'QuickMonitor').Text  = $monitorLine
+(& $el 'QuickOutput').Text   = "$($outSize.Text)  ($('{0:N1}' -f ($outSize.W * $outSize.H / 1e6)) MP)"
+(& $el 'QuickRender').Text   = "$($render[0]) x $($render[1])  ($('{0:N1}' -f ($render[0] * $render[1] / 1e6)) MP)"
+(& $el 'QuickCap').Text      = "$($options.frame_rate) fps"
+(& $el 'ScreenMonitor').Text = $monitorLine
+(& $el 'ScreenOutput').Text  = $outSize.Text
+(& $el 'ScreenRender').Text  = "$($render[0])x$($render[1])"
+(& $el 'ScreenScale').Text   = $outScale.Text
+(& $el 'ScreenWhy').Text = (
+    "El panel muestra $('{0:N1}' -f ($outSize.W * $outSize.H / 1e6)) MP. Con salida 4K sobre un panel menor, " +
+    "el juego reescalaba a 8,3 MP y Windows lo volvia a bajar: 12,0 MP por cuadro y 42,3 ms de mediana " +
+    "(23,6 fps), con la GPU sin descansar ni 2 ms. Asi son 7,9 MP y los pixeles llegan 1:1, sin doble escalado."
 )
+(& $el 'FactGpu').Text    = if ($gpuName) { $gpuName } else { 'GPU' }
+(& $el 'FactGame').Text   = if ($script:chosen) { (Get-GameName $script:chosen) } else { 'Sin juego' }
+(& $el 'FactScreen').Text = if ($monitor) { "$($monitor.Width)x$($monitor.Height) - $($outScale.Text)" } else { 'Pantalla' }
+(& $el 'OptionsPath').Text = $optFile
 
+# Listas de los desplegables.
 foreach ($v in @('30', '40', '60')) { [void]$fpsBox.Items.Add($v) }
 $fpsBox.SelectedItem = if ($options.frame_rate -in @('30', '40', '60')) { $options.frame_rate } else { '30' }
 foreach ($v in @('free', 'fast', 'title')) { [void]$coresBox.Items.Add($v) }
 $coresBox.SelectedItem = if ($options.cores -in @('free', 'fast', 'title')) { $options.cores } else { 'free' }
 
-# --------------------------------------------------------------- dibujar ---
+[void]$monitorBox.Items.Add('auto')
+foreach ($s in $engineSizes) { [void]$monitorBox.Items.Add($s.Text) }
+$monitorBox.SelectedItem = if ($options.monitor -and $monitorBox.Items.Contains($options.monitor)) { $options.monitor } else { 'auto' }
+
+[void]$scaleBox.Items.Add('auto')
+foreach ($s in $scaleChoices) { [void]$scaleBox.Items.Add($s.Text) }
+$scaleBox.SelectedItem = if ($options.upscaler_mode -and $scaleBox.Items.Contains($options.upscaler_mode)) { $options.upscaler_mode } else { 'auto' }
+
+# --------------------------------------------------------------- estado ----
+function Say([string]$text, [string]$kind = 'ok') {
+    $statusText.Text = $text
+    $brush = switch ($kind) {
+        'warn' { '#FBBF24' }
+        'err'  { '#F87171' }
+        default { '#4ADE80' }
+    }
+    $statusDot.Fill = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($brush))
+}
+
+$panes = @{
+    Play     = @{ Pane = $panePlay;    Nav = $navPlay;     Title = 'Jugar';    Meta = '' }
+    Games    = @{ Pane = $paneGames;   Nav = $navGames;    Title = 'Juegos';   Meta = 'Detectados en este PC' }
+    Screen   = @{ Pane = $paneScreen;  Nav = $navScreen;   Title = 'Pantalla'; Meta = 'El monitor manda: salida y escala salen de aqui' }
+    Settings = @{ Pane = $paneSetting; Nav = $navSettings; Title = 'Ajustes';  Meta = 'Se guardan en options.ini al jugar' }
+    Console  = @{ Pane = $paneConsole; Nav = $navConsole;  Title = 'Registro'; Meta = 'Lo que escribe el juego mientras corre' }
+}
+
+function Show-Pane([string]$id) {
+    foreach ($k in $panes.Keys) {
+        $panes[$k].Pane.Visibility = if ($k -eq $id) { 'Visible' } else { 'Collapsed' }
+        $panes[$k].Nav.IsChecked = ($k -eq $id)
+    }
+    $pageTitle.Text = $panes[$id].Title
+    $pageMeta.Text  = $panes[$id].Meta
+    if ($id -eq 'Console') { Update-Log }
+    if ($id -eq 'Play') { Update-Live }
+}
+
 function Update-GameList {
     $gamesList.Items.Clear()
-    foreach ($g in $script:games) { [void]$gamesList.Items.Add($g) }
-    $countText.Text = "$(@($script:games).Count)"
-    if (@($script:games).Count -eq 0) {
+    foreach ($g in @($script:games)) { [void]$gamesList.Items.Add($g) }
+    $n = @($script:games).Count
+    $gamesBadge.Text = "$n"
+    if ($n -eq 0) {
         $noGames.Visibility = 'Visible'
         $playButton.IsEnabled = $false
         return
@@ -584,42 +1081,79 @@ function Update-GameList {
         $script:chosen = $script:games[0].Path
     }
     $gamesList.SelectedIndex = $idx
+    (& $el 'FactGame').Text = (Get-GameName $script:chosen)
 }
 
-function Busy([string]$text) {
-    $statusT.Text = $text
-    $win.Dispatcher.Invoke([action] { }, [System.Windows.Threading.DispatcherPriority]::Render)
+function Update-Live {
+    # Del registro sale el ritmo real: la ultima linea de fps y la sesion.
+    if (-not (Test-Path -LiteralPath $logFile)) {
+        (& $el 'StatFps').Text = '—'
+        (& $el 'StatMs').Text = '—'
+        return
+    }
+    try {
+        $tail = Get-Content -LiteralPath $logFile -Tail 60 -ErrorAction Stop
+        $best = $null
+        foreach ($line in $tail) {
+            $plain = $line -replace '\x1b\[[0-9;]*m', ''
+            if ($plain -match '([\d.]+) fps, ([\d.]+) ms/frame') {
+                $best = @([double]$matches[1], [double]$matches[2])
+            }
+        }
+        if ($best) {
+            (& $el 'StatFps').Text = ('{0:N1}' -f $best[0])
+            (& $el 'StatMs').Text  = ('{0:N1} ms' -f $best[1])
+        }
+    } catch { }
 }
 
-Update-GameList
+function Update-Log {
+    if (-not (Test-Path -LiteralPath $logFile)) {
+        $logBox.Text = "No hay registro todavia: $logFile"
+        return
+    }
+    try {
+        $lines = Get-Content -LiteralPath $logFile -Tail 400 -ErrorAction Stop
+        $clean = foreach ($l in $lines) { $l -replace '\x1b\[[0-9;]*m', '' }
+        $logBox.Text = ($clean -join "`r`n")
+        $logBox.ScrollToEnd()
+    } catch {
+        $logBox.Text = "No se pudo leer el registro: $($_.Exception.Message)"
+    }
+}
 
-# ---------------------------------------------------------------- eventos ---
+# --------------------------------------------------------------- eventos ---
 $titleBar.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch { } })
-$closeBtn.Add_Click({ $win.Close() })
-$playButton.Add_Click({ })
+(& $el 'CloseButton').Add_Click({ $win.Close() })
+(& $el 'MinButton').Add_Click({ $win.WindowState = 'Minimized' })
+
+$navPlay.Add_Click({ Show-Pane 'Play' })
+$navGames.Add_Click({ Show-Pane 'Games' })
+$navScreen.Add_Click({ Show-Pane 'Screen' })
+$navSettings.Add_Click({ Show-Pane 'Settings' })
+$navConsole.Add_Click({ Show-Pane 'Console' })
 
 $gamesList.Add_SelectionChanged({
     if ($null -eq $gamesList.SelectedItem) { return }
     $script:chosen = $gamesList.SelectedItem.Path
-    $statusT.Text = ''
+    (& $el 'FactGame').Text = $gamesList.SelectedItem.Name
 })
 
-$rescanBtn.Add_Click({
-    $rescanBtn.IsEnabled = $false
-    $rescanBtn.Content = 'Buscando...'
-    Busy 'Buscando juegos en las carpetas habituales (unos segundos)...'
+(& $el 'RescanButton').Add_Click({
+    (& $el 'RescanButton').IsEnabled = $false
+    Say 'Buscando juegos en las carpetas habituales...' 'warn'
+    $win.Dispatcher.Invoke([action] { }, [System.Windows.Threading.DispatcherPriority]::Render)
     try {
         $script:games = @(Find-Games)
         Update-GameList
-        $statusT.Text = "Encontrados: $(@($script:games).Count)."
+        Say "Encontrados: $(@($script:games).Count)."
     } catch {
-        $statusT.Text = "Error al buscar: $($_.Exception.Message)"
+        Say "No se pudo buscar: $($_.Exception.Message)" 'err'
     }
-    $rescanBtn.Content = 'Buscar otra vez'
-    $rescanBtn.IsEnabled = $true
+    (& $el 'RescanButton').IsEnabled = $true
 })
 
-$addBtn.Add_Click({
+(& $el 'AddFolderButton').Add_Click({
     Add-Type -AssemblyName System.Windows.Forms
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
     $dlg.Description = "Carpeta del juego (la que tiene $titleExe)"
@@ -627,48 +1161,73 @@ $addBtn.Add_Click({
     if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $dir = $dlg.SelectedPath
     if (-not (Test-Path -LiteralPath (Join-Path $dir $titleExe))) {
-        $statusT.Text = "Esa carpeta no tiene $titleExe."
+        Say "Esa carpeta no tiene $titleExe." 'err'
         return
     }
     $g = [pscustomobject]@{ Name = (Get-GameName $dir); Path = $dir; Exe = (Join-Path $dir $titleExe) }
     $list = New-Object System.Collections.ArrayList
-    foreach ($old in $script:games) { if ($old.Path -ne $dir) { [void]$list.Add($old) } }
+    foreach ($old in @($script:games)) { if ($old.Path -ne $dir) { [void]$list.Add($old) } }
     [void]$list.Add($g)
-    $script:games = @($list | Sort-Object Name)
+    $script:games  = @($list | Sort-Object Name)
     $script:chosen = $dir
     Update-GameList
-    $statusT.Text = "Anadido: $($g.Name)"
+    Say "Anadido: $($g.Name)"
+})
+
+(& $el 'AllSettingsButton').Add_Click({ Show-Pane 'Settings' })
+(& $el 'ConsoleButton').Add_Click({ Show-Pane 'Console' })
+(& $el 'RefreshLogButton').Add_Click({ Update-Log; Say 'Registro actualizado.' })
+
+(& $el 'FolderButton').Add_Click({
+    Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$here`""
+})
+
+(& $el 'OpenOptionsButton').Add_Click({
+    if (Test-Path -LiteralPath $optFile) { Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$optFile`"" }
 })
 
 $playButton.Add_Click({
     if (-not $script:chosen) {
-        $statusT.Text = 'Elige un juego primero (o anade su carpeta).'
+        Say 'Elige un juego primero (o anade su carpeta).' 'warn'
+        Show-Pane 'Games'
         return
     }
     if (-not (Test-Path -LiteralPath (Join-Path $script:chosen $titleExe))) {
-        $statusT.Text = "No esta $titleExe en $($script:chosen). Anade la carpeta correcta."
+        Say "No esta $titleExe en $($script:chosen)." 'err'
+        Show-Pane 'Games'
         return
     }
-    $options.frame_rate = [string]$fpsBox.SelectedItem
-    $options.cores = [string]$coresBox.SelectedItem
+    $options.frame_rate    = [string]$fpsBox.SelectedItem
+    $options.cores         = [string]$coresBox.SelectedItem
+    $options.monitor       = if ($monitorBox.SelectedItem) { [string]$monitorBox.SelectedItem } else { 'auto' }
+    $options.upscaler_mode = if ($scaleBox.SelectedItem) { [string]$scaleBox.SelectedItem } else { 'auto' }
     Write-Options $options
     Set-Content -LiteralPath $gameFile -Value $script:chosen -Encoding utf8
     Write-Games
 
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + (Join-Path $bin 'launch.ps1') + '"'))
     if ($introBox.IsChecked) { $argList += '-Intro' }
-    Busy 'Arrancando el juego...'
+
+    Say 'Arrancando el juego...' 'warn'
     $playButton.IsEnabled = $false
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WorkingDirectory $here -WindowStyle Hidden
-    Start-Sleep -Milliseconds 800
-    $win.Close()
+    $win.Dispatcher.Invoke([action] { }, [System.Windows.Threading.DispatcherPriority]::Render)
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WorkingDirectory $here -WindowStyle Hidden
+        Start-Sleep -Milliseconds 900
+        $win.Close()
+    } catch {
+        Say "No se pudo arrancar: $($_.Exception.Message)" 'err'
+        $playButton.IsEnabled = $true
+    }
 })
 
 $win.Add_Loaded({
+    Update-GameList
+    Show-Pane 'Play'
     if (@($script:games).Count -eq 0) {
-        $statusT.Text = 'No se encontro ningun juego. Anade su carpeta.'
+        Say 'No se encontro ningun juego. Anade su carpeta en Juegos.' 'warn'
     } else {
-        $statusT.Text = "Listo. $(@($script:games).Count) juego(s) detectado(s)."
+        Say "Listo: $(@($script:games).Count) juego(s), $($outSize.Text) en el panel."
     }
 })
 
