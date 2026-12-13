@@ -4695,6 +4695,177 @@ mod gpu {
         out
     }
 
+    /// Stage 3.3: a console wave of 64 lanes, run as two host waves of 32,
+    /// passes values between the halves. `v_readlane` of a lane fixed in the
+    /// code (40, from the far half) and of a lane the root constant names, a
+    /// `v_writelane` into lane 40 read back from the far half, and the count
+    /// of a 64-bit ballot (`s_bcnt1_i32_b64` of `vcc`). Every lane stores the
+    /// same value, so the dword read back is the answer.
+    #[test]
+    fn wave64_halves_pass_values_between_them_on_gpu() {
+        const V_MBCNT_LO: u16 = 0x365;
+        const V_MBCNT_HI: u16 = 0x366;
+        const V_READLANE: u16 = 0x360;
+        const V_WRITELANE: u16 = 0x361;
+
+        // v1 = this thread's console lane: 0..63.
+        let lane = || {
+            let mut b = Vec::new();
+            b.extend(vop3(V_MBCNT_LO, 1, 193, 128, 0));
+            b.extend(vop3(V_MBCNT_HI, 1, 193, vgpr(1), 0));
+            b
+        };
+        // v_readlane_b32 s12, v1, 40 (the far half), then v_mov_b32 v0, s12.
+        let fixed: Vec<u32> = {
+            let mut b = lane();
+            b.extend(vop3(V_READLANE, 12, vgpr(1), 128 + 40, 0));
+            b.push(vop1(0x001, 0, sgpr(12)));
+            b
+        };
+        // v_readlane_b32 s12, v1, s0.
+        let computed: Vec<u32> = {
+            let mut b = lane();
+            b.extend(vop3(V_READLANE, 12, vgpr(1), 0, 0));
+            b.push(vop1(0x001, 0, sgpr(12)));
+            b
+        };
+        // v_writelane_b32 v2, s0, 40; v_readlane_b32 s12, v2, 40.
+        let written: Vec<u32> = {
+            let mut b = lane();
+            b.extend(vop3(V_WRITELANE, 2, 0, 128 + 40, 0));
+            b.extend(vop3(V_READLANE, 12, vgpr(2), 128 + 40, 0));
+            b.push(vop1(0x001, 0, sgpr(12)));
+            b
+        };
+        // v_cmp_gt_u32 vcc, s0, v1: the lanes below s0; s_bcnt1_i32_b64 s13, vcc.
+        let counted: Vec<u32> = {
+            let mut b = lane();
+            b.push(0x7C00_0000 | 0xC4 << 17 | 1 << 9); // v_cmp_gt_u32 vcc, s0, v1
+            b.push(0xBE80_0000 | 13 << 16 | 0x10 << 8 | VCC_LO);
+            b.push(vop1(0x001, 0, sgpr(13)));
+            b
+        };
+        // (the program, its cases, the dword each case stores)
+        let checks: [(&[u32], &[[u32; 4]], &[u32]); 4] = [
+            (&fixed, &[[0, 0, 0, 0]], &[40]),
+            (&computed, &[[40, 0, 0, 0], [3, 0, 0, 0], [63, 0, 0, 0]], &[40, 3, 63]),
+            (&written, &[[7, 0, 0, 0]], &[7]),
+            (&counted, &[[40, 0, 0, 0], [8, 0, 0, 0], [64, 0, 0, 0]], &[40, 8, 64]),
+        ];
+        for (body, cases, want) in checks {
+            let got = run_lds(body, cases);
+            assert_eq!(got, want, "a wave of 64 run as two of 32");
+        }
+    }
+
+    /// Stage 3.3: only one half of the console wave is in EXEC. The first
+    /// active lane of a run that starts past lane 31 (`v_readfirstlane`
+    /// inside the guarded flow, where the half that holds no lane runs
+    /// nothing and must not wait for the other), and a count of the lanes
+    /// the guard holds (`s_bcnt1_i32_b64` of `vcc`).
+    #[test]
+    fn wave64_one_half_active_first_lane_and_counts_on_gpu() {
+        const V_MBCNT_LO: u16 = 0x365;
+        const V_MBCNT_HI: u16 = 0x366;
+        let lane = || {
+            let mut b = Vec::new();
+            b.extend(vop3(V_MBCNT_LO, 1, 193, 128, 0));
+            b.extend(vop3(V_MBCNT_HI, 1, 193, vgpr(1), 0));
+            b
+        };
+        // v_cmp_ge_u32 vcc, v1, s1: the lanes s1..63.
+        let guard = |b: &mut Vec<u32>| {
+            b.push(0x7C00_0000 | 0xC3 << 17 | 1 << 9 | 1); // v_cmp_le_u32 vcc, s1, v1: lanes s1..63
+            b.push(s_and_saveexec_vcc64(20));
+        };
+        let restore = |b: &mut Vec<u32>| {
+            b.push(0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20); // s_mov_b64 exec, s[20:21]
+            b.push(vop1(0x001, 0, sgpr(12)));
+        };
+        // The first lane of EXEC, from the half that has one.
+        let first: Vec<u32> = {
+            let mut b = lane();
+            guard(&mut b);
+            b.push(vop1(0x002, 12, vgpr(1))); // v_readfirstlane_b32 s12, v1
+            restore(&mut b);
+            b
+        };
+        // The count of the guard's lanes.
+        let count: Vec<u32> = {
+            let mut b = lane();
+            b.push(0x7C00_0000 | 0xC3 << 17 | 1 << 9 | 1);
+            b.push(0xBE80_0000 | 13 << 16 | 0x10 << 8 | 106); // s_bcnt1_i32_b64 s13, vcc
+            b.push(vop1(0x001, 0, sgpr(13)));
+            b
+        };
+        let cases = [[0, 32, 0, 0], [0, 40, 0, 0], [0, 33, 0, 0], [0, 0, 0, 0]];
+        let first_got = run_lds(&first, &cases);
+        let count_got = run_lds(&count, &cases);
+        assert_eq!(first_got, [32, 40, 33, 0], "the first lane of a half");
+        assert_eq!(count_got, [32, 24, 31, 64], "the guard's lanes");
+    }
+
+    /// Stage 3.3: the first set lane of a mask (`s_ff1_i32_b64`) whose only
+    /// lanes are in the upper half, and a lane read (`v_readlane`) asked
+    /// inside flow one half alone runs: the other half must never wait at a
+    /// barrier for it (a shader that cannot read the lane is refused, and
+    /// one that can reads lane 40's value; a deadlock or a wrong value fails).
+    #[test]
+    fn wave64_upper_half_only_masks_and_a_lane_read_in_divergent_flow() {
+        const V_MBCNT_LO: u16 = 0x365;
+        const V_MBCNT_HI: u16 = 0x366;
+        let lane = || {
+            let mut b = Vec::new();
+            b.extend(vop3(V_MBCNT_LO, 1, 193, 128, 0));
+            b.extend(vop3(V_MBCNT_HI, 1, 193, vgpr(1), 0));
+            b
+        };
+        // v_cmp_le_u32 vcc, s1, v1 (the lanes s1..63), s_ff1_i32_b64 s12, vcc.
+        let ff1: Vec<u32> = {
+            let mut b = lane();
+            b.push(0x7C00_0000 | 0xC3 << 17 | 1 << 9 | 1);
+            b.push(0xBE80_0000 | 12 << 16 | 0x14 << 8 | 106); // s_ff1_i32_b64 s12, vcc
+            b.push(vop1(0x001, 0, sgpr(12)));
+            b
+        };
+        // The same guard, then v_readlane_b32 s12, v1, 40 (the far half).
+        let read: Vec<u32> = {
+            let mut b = lane();
+            b.push(0x7C00_0000 | 0xC3 << 17 | 1 << 9 | 1);
+            b.push(s_and_saveexec_vcc64(20));
+            b.extend(vop3(0x360, 12, vgpr(1), 128 + 40, 0));
+            b.push(0xBE80_0000 | 126 << 16 | 0x04 << 8 | 20); // s_mov_b64 exec, s[20:21]
+            b.push(vop1(0x001, 0, sgpr(12)));
+            b
+        };
+        assert_eq!(
+            run_lds(&ff1, &[[0, 32, 0, 0], [0, 40, 0, 0], [0, 33, 0, 0], [0, 64, 0, 0]]),
+            [32, 40, 33, u32::MAX],
+            "the first lane of a mask whose only lanes are in the upper half"
+        );
+        // A refusal is the safe answer; a value must be lane 40's.
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _wave = HostWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let shader = build_cs_lds(&read, 1, 64, true);
+        for warp in [false, true] {
+            let Ok(host) = device(warp) else { continue };
+            if let Some(n) = shader.wave_size
+                && !supports_wave(&host, n)
+            {
+                continue;
+            }
+            match run(&host, &shader, &[[0, 0, 0, 0]], None) {
+                Ok(got) => assert_eq!(got, [40], "a lane read inside divergent flow"),
+                Err(e) => assert!(
+                    e.contains("lane read") || e.contains("lane mask") || e.contains("unsupported"),
+                    "unexpected refusal: {e}"
+                ),
+            }
+        }
+    }
+
     /// RDNA2: an LDS access past the group's declared LDS reads 0 and drops
     /// writes. The console program is a wave of 64 lanes, run as two host
     /// waves of 32, so the dwords ShadeX keeps past the program's (the wave
