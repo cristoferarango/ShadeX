@@ -79,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/place.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),

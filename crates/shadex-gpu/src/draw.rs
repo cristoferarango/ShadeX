@@ -1532,6 +1532,19 @@ fn picks_fit(picks: &[u32]) -> bool {
     picks.last().is_none_or(|&k| list_holds(k))
 }
 
+/// Whether a list of `places` holds every place `picks` selects: a place
+/// past it would be read from whatever lies there (another list's words).
+fn list_holds_picks(places: usize, picks: &[u32]) -> bool {
+    picks.last().is_none_or(|&k| (k as usize) < places)
+}
+
+/// The places a table's list must have to hold every place a stage selects:
+/// the layout's own count, or the last place selected plus one where that is
+/// past it (a null slot there: `title(k)` names no record past the table).
+fn places_for(count: u32, picks: &[u32]) -> u32 {
+    picks.last().map_or(count, |&k| count.max(k.saturating_add(1)))
+}
+
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
 /// many. Entry k, at `table` + 32?k, is at or past the heap's start as
@@ -2430,7 +2443,7 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod list_reach_tests {
-    use super::{LIST_MOST, list_holds, picks_fit};
+    use super::{LIST_MOST, list_holds, list_holds_picks, picks_fit, places_for};
 
     /// The list holds every place below its most, and not that one.
     #[test]
@@ -2452,6 +2465,35 @@ mod list_reach_tests {
         assert!(!picks_fit(&[LIST_MOST]));
         assert!(!picks_fit(&[0, 5, LIST_MOST]));
         assert!(!picks_fit(&[u32::MAX]));
+    }
+
+    /// A list of places holds the picks it reaches and not one past its
+    /// last place (that one is read from the words that follow it).
+    #[test]
+    fn a_list_holds_the_places_it_reaches_and_no_more() {
+        assert!(list_holds_picks(1, &[]));
+        assert!(list_holds_picks(4, &[0, 3]));
+        assert!(!list_holds_picks(4, &[4]));
+        assert!(!list_holds_picks(4, &[0, 4]));
+        assert!(!list_holds_picks(0, &[0]));
+        // (A list of one place, the null slot a stage with no table reads.)
+        assert!(list_holds_picks(1, &[0]));
+    }
+
+    /// The list grows to hold a place selected past the layout's own count,
+    /// with a null slot there, and keeps the layout's count otherwise.
+    #[test]
+    fn a_list_grows_to_the_last_place_its_stage_selects() {
+        assert_eq!(places_for(0, &[]), 0);
+        assert_eq!(places_for(7, &[]), 7);
+        assert_eq!(places_for(7, &[0, 3]), 7);
+        assert_eq!(places_for(7, &[7]), 8);
+        assert_eq!(places_for(7, &[0, 9]), 10);
+        assert_eq!(places_for(0, &[2]), 3);
+        // (A place at the list's most still counts as one the list must
+        // hold; `picks_fit` is what refuses it.)
+        assert_eq!(places_for(0, &[LIST_MOST - 1]), LIST_MOST);
+        assert_eq!(places_for(0, &[u32::MAX]), u32::MAX, "no wrap past the last place");
     }
 }
 
@@ -6019,12 +6061,17 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        // A standing list holds a word for every place the stage may read:
+        // one selected now past the places the last build wrote would be
+        // read from whatever lies past the list (another list's words).
+        let holds_picks = list_holds_picks(built.words.len(), reads.picks);
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
-            && built.writes == writes;
+            && built.writes == writes
+            && holds_picks;
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -6054,6 +6101,12 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            // The places a bind selects (a root constant's index, a half the
+            // stage moves) that the layout does not name, past its own: the
+            // list holds them too, a null slot there (as past the heap's end,
+            // `title(k)` names no record), so a program that reads one reads a
+            // descriptor and not the words of another list past this one.
+            let count = places_for(count, reads.picks);
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()

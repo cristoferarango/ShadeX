@@ -685,15 +685,74 @@ mod gpu {
         assert!(!whole.iter().any(|o| o == "bufferLoad.f32"), "four channels: nothing read first: {whole:?}");
     }
 
+    /// The resource tracer's answer for `body` in [`build_two_view_cs`]'s program (the IR
+    /// alone: no device), and its structured form.
+    fn trace_two_views(body: &[u32]) -> Result<resource::Resources, crate::ShaderError> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8)?;
+        let st = structure::structure(&p)?;
+        let layout = [
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        resource::track(&p, &layout, HwStage::Cs, Some(&st))
+    }
+
+    /// A table's place named by a root constant: the tracer takes the constant as the
+    /// address's computed term (`resource.rs` `constant_index`, `smem_address`) and names the
+    /// view the host must write (`root_indexed_views`), for the dword the code adds and for
+    /// that dword shifted by 5 (the console's dword index into a table). An offset that is a
+    /// root parameter's first dword but no constant (a table's own address) stays refused:
+    /// the host could name no place for it, and a place nothing wrote would be read as a
+    /// null descriptor.
+    #[test]
+    fn a_table_place_named_by_a_root_constant_is_traced_and_one_that_is_no_constant_is_refused() {
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30) | (op << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let load = s_load_dwordx4_at(8, 4, 13);
+        // (the load's descriptor is used: a descriptor no access names is not traced)
+        let use_it = buffer_store_dword(0, 8, 0);
+        for (what, mov, shift) in [
+            ("the constant's dword", s_mov_b32(13, 0), 0),
+            ("the constant's dword shifted by 5 (s_lshl_b32)", sop2(0x1E, 13, 0, 128 + 5), 5),
+        ] {
+            let mut body = vec![mov];
+            body.extend_from_slice(&load);
+            body.extend_from_slice(&use_it);
+            let res = trace_two_views(&body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(res.root_indexed_views.len(), 1, "{what}: one place named");
+            let v = res.root_indexed_views[0];
+            assert_eq!(
+                (v.table_slot, v.constant_slot, v.constant_dword, v.byte_offset, v.shift),
+                (1, 0, 0, 0, shift),
+                "{what}"
+            );
+        }
+        // A table's own address as the offset: no place to name, refused as before.
+        let mut body = vec![s_mov_b32(13, 4)];
+        body.extend_from_slice(&load);
+        body.extend_from_slice(&use_it);
+        match trace_two_views(&body) {
+            Err(crate::ShaderError::Unsupported { what, .. }) => assert_eq!(what, "an offset from a root parameter"),
+            other => panic!("a table address as an offset must be refused, got {other:?}"),
+        }
+    }
+
     /// A place of a table is one eight-byte record: its slot, then its
     /// metadata word (`draw::RECORD`). The program loads the table entry at
-    /// byte offset 32 (the table's second place) and stores `format_xy` of
-    /// (9, 8) at each lane's element through that place's typed view. The
-    /// offset is an SGPR the program fills with a constant; an offset *derived
-    /// from a root constant* is still refused by the resource tracer (`an
-    /// offset from a root parameter`, `smem_address` in `resource.rs`) rather
-    /// than guessed at, so this test pins the record's arithmetic and not yet
-    /// root-constant place selection.
+    /// the byte offset root constant `s0` holds (the console's own way of
+    /// naming a place, `s_load_dwordx4 s[8:11], s[4:5], s0`) and stores
+    /// `format_xy` of (9, 8) at each lane's element through that place's
+    /// typed view. The host binds `s0` = 32, the table's second place, so the
+    /// address's offset is one only the program's run decides: the resource
+    /// tracer must take it as the computed term of a table address
+    /// (`resource.rs` [`smem_address`], `constant_index`) and the emitted
+    /// code must read the record where it lands.
     ///
     /// - the slot at `8 * 1` names the heap's second slot, so the store lands
     ///   in the buffer's second half and the first is untouched;
@@ -705,11 +764,13 @@ mod gpu {
     /// read at `4 * 1` (the old four-byte record) names the heap's first
     /// slot, and a word read at `8 * 1` (the slot's own dword) says the
     /// record has one channel, so both land in the first half or write z and
-    /// w zero there.
+    /// w zero there. A tracer that refused the root constant's offset fails
+    /// the build outright, as one that read the wrong place writes the wrong
+    /// half.
     #[test]
-    fn a_table_place_is_one_eight_byte_record_of_slot_and_metadata() {
+    fn a_table_place_selected_by_a_root_constant_is_one_eight_byte_record() {
         use super::super::place::{Class, Place};
-        let mut body = vec![s_mov_b32(13, 128 + 32)]; // s13 = 32: the table's place 1
+        let mut body = vec![s_mov_b32(13, 0)]; // s13 = s0: the root constant
         body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13)); // the place s0 names
         body.extend_from_slice(&vop1_lit(0x01, 1, 9.0f32.to_bits()));
         body.extend_from_slice(&vop1_lit(0x01, 2, 8.0f32.to_bits()));
@@ -743,7 +804,8 @@ mod gpu {
                 continue;
             }
             for (records, want) in cases {
-                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true) {
+                // `s0` = 32: the table's second place, which the host binds.
+                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true, 32) {
                     Ok(words) => words,
                     Err(e) => panic!("{backend}: {e}"),
                 };
@@ -2152,19 +2214,22 @@ mod gpu {
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
     /// 128 dwords after the run.
     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
-        run_two_views_with(host, shader, &[[0, 0], [1, 0]], None, false)
+        run_two_views_with(host, shader, &[[0, 0], [1, 0]], None, false, 0)
     }
 
     /// [`run_two_views`] with the table's two records (`[slot, metadata word]` each, the
     /// host's `draw::RECORD` of eight bytes), the buffer seeded with `seed` (four dwords per
     /// element, 16 elements per half) before the dispatch, and both heap slots typed
     /// `R32G32B32A32_FLOAT` views (raw `R32_TYPELESS` ones when `typed` is false).
+    /// `constant0`: the value of the root constants' first dword (`s0`), which a program
+    /// may hold the table's offset in.
     fn run_two_views_with(
         host: &Host,
         shader: &HostShader,
         records: &[[u32; 2]],
         seed: Option<[u32; 4]>,
         typed: bool,
+        constant0: u32,
     ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
@@ -2279,7 +2344,8 @@ mod gpu {
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    (RootType::Constants, 0) => constant0,
+                    (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     // (The view's title address, which only code that computes
                     // with the descriptor's dwords reads: this program does
