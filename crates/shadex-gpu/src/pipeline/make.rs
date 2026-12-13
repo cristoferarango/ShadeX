@@ -474,6 +474,30 @@ fn keep_drawn_pipelines_enabled() -> bool {
     })
 }
 
+/// How many of the drawn history's keys are kept resident at a start when
+/// `SHADEX_KEEP_DRAWN_MOST` says nothing: the most recent ones.
+///
+/// The history is appended in draw order, so its tail is what a session
+/// draws with; the rest are made from their blobs at their first draw, in
+/// milliseconds (`super::blobs`), which is the trade the commit guard
+/// already takes. Without a cap the whole history is re-held at every start,
+/// and 5,401 keys measured on this machine were about 0.7 GB of commit held
+/// for the run: nothing releases a kept graphics pipeline, so that figure
+/// could only grow as play drew more.
+const DRAWN_KEPT_MOST: usize = 2_048;
+
+/// The cap [`drawn_before`] applies: [`DRAWN_KEPT_MOST`], or what
+/// `SHADEX_KEEP_DRAWN_MOST` says (0 keeps none of the history).
+fn drawn_kept_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("SHADEX_KEEP_DRAWN_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DRAWN_KEPT_MOST)
+    })
+}
+
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
@@ -572,10 +596,13 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let (drawn, history) = super::created::drawn_most_recent(drawn_kept_most());
             tracing::info!(
                 count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (SHADEX_KEEP_DRAWN_PIPELINES=0 to disable)"
+                history,
+                left_to_blobs = history.saturating_sub(drawn.len()),
+                most = drawn_kept_most(),
+                "pipelines: the most recently drawn graphics pipelines are kept resident; the rest are made from their blobs at their first draw (SHADEX_KEEP_DRAWN_PIPELINES=0 to disable, SHADEX_KEEP_DRAWN_MOST for how many)"
             );
             drawn
         })

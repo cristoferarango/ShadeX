@@ -431,6 +431,22 @@ fn figures() -> Vec<Figure> {
         "graphics pipelines held resident",
         crate::pipeline::resident_graphics(),
     ));
+    // What those held pipelines' shaders weigh, and what the blob writer still
+    // holds before it writes: the two costs beside the count, so the count is
+    // not read as bytes.
+    let kept = crate::pipeline::kept();
+    // Containers and their host code together: of the four, two count entries
+    // and two count bytes.
+    let shaders = kept[1].saturating_add(kept[3]);
+    if shaders > 0 {
+        out.push(Figure::bytes("kept shader containers and host code", shaders));
+    }
+    if crate::pipeline::blobs::queued_writes() > 0 {
+        out.push(Figure::count(
+            "pipeline blobs waiting to be written",
+            crate::pipeline::blobs::queued_writes(),
+        ));
+    }
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));

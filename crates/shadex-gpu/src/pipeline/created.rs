@@ -808,6 +808,49 @@ pub(crate) fn quads() -> HashSet<String> {
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
+/// The `most` most recently drawn pipeline keys, and how many distinct keys
+/// the history holds in all.
+///
+/// The history is appended in draw order, so it is read from its end: the
+/// last keys are what a session draws with (`make::drawn_before` keeps only
+/// those resident).
+pub(crate) fn drawn_most_recent(most: usize) -> (HashSet<String>, usize) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashSet::new(), 0);
+    };
+    let Ok(bytes) = std::fs::read(dir.join(DRAWN_FILE)) else {
+        return (HashSet::new(), 0);
+    };
+    most_recent_in(&bytes, most)
+}
+
+/// [`drawn_most_recent`] over the history's bytes: the last `most` distinct
+/// keys, and how many distinct keys there are. A short hex tail is a key
+/// that was being written when the run ended, and is not one (`drawn_index`).
+fn most_recent_in(bytes: &[u8], most: usize) -> (HashSet<String>, usize) {
+    let mut keys = HashSet::new();
+    let (_, whole) = drawn_index(bytes);
+    let lines = || {
+        bytes[..whole].split(|&b| b == b'\n').filter_map(|line| {
+            let line = std::str::from_utf8(line).ok()?.trim();
+            (!line.is_empty()).then(|| line.to_owned())
+        })
+    };
+    let history: HashSet<String> = lines().collect();
+    if most > 0 {
+        for line in lines().rev() {
+            keys.insert(line);
+            if keys.len() == most {
+                break;
+            }
+        }
+    }
+    (keys, history.len())
+}
+
+/// The keys of the drawn history, all of them (tests and tools; the resident
+/// decision reads the tail only, [`drawn_most_recent`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
@@ -1171,6 +1214,26 @@ mod tests {
         assert_eq!(visit_listed(&file, |_| visited += 1), whole);
         assert_eq!(visited, 1);
         assert_eq!(visit_listed(b"wrong tag", |_| panic!("unexpected recipe")), 0);
+    }
+
+    #[test]
+    fn the_resident_history_is_the_tail_and_the_cap_holds() {
+        let key = |n: u32| format!("{n:032x}");
+        let history: String = (0..10).map(|n| format!("{}\n", key(n))).collect();
+        // The tail is what a session draws with: the last keys were drawn last.
+        let (kept, all) = most_recent_in(history.as_bytes(), 3);
+        assert_eq!(all, 10, "the history's size is reported whole");
+        assert_eq!(kept.len(), 3);
+        for n in 7..10 {
+            assert!(kept.contains(&key(n)), "the most recent key {n} was dropped");
+        }
+        assert!(!kept.contains(&key(0)), "an old key was kept over a recent one");
+        // A cap of zero keeps nothing, and a short history is kept whole.
+        assert!(most_recent_in(history.as_bytes(), 0).0.is_empty());
+        assert_eq!(most_recent_in(history.as_bytes(), 99).0.len(), 10);
+        // A key being written when the run ended is not a key.
+        let torn = format!("{}{}", history, &key(11)[..9]);
+        assert_eq!(most_recent_in(torn.as_bytes(), 99).1, 10);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
