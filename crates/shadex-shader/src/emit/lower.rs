@@ -34,6 +34,12 @@ mod halves;
 /// raw view of the same bytes, a child module likewise.
 #[path = "dwords.rs"]
 mod dwords;
+
+/// The rule the typed paths read a program's access by
+/// ([`dwords::at_its_element`]), for the tests that hold it to the
+/// instruction's fields.
+#[cfg(test)]
+pub(crate) use dwords::at_its_element;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -18014,6 +18020,15 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
+        // Whether the access names its element and nothing else: no offset
+        // in the instruction, none in a register, and no base of its own (the
+        // `soffset`, which the host's view begins at). A typed access of DXIL
+        // places only a whole element, so any other offset has no typed
+        // lowering ([`Self::dword_place`]'s raw view is the one at a place
+        // whose accesses are whole dwords). Read off the program's own
+        // fields: the offset `off` below is a value of the emitted module,
+        // whose constants are numbered, and one of those is not a zero.
+        let at_element = dwords::at_its_element(inst);
         let mut off = self.s.m.i32(u32::from(*offset));
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;
@@ -18370,7 +18385,7 @@ impl<'a> Lower<'a> {
                 // their dwords at the byte the element's real size and the
                 // offset make ([`Self::typed_store_raw`]).
                 let dword = self.dword_place(src, inst);
-                if dword.is_none() && !matches!(off, V::Const(0)) {
+                if dword.is_none() && !at_element {
                     return Err("a typed buffer store at an offset");
                 }
                 return self.typed_store(site, src, index, off, &vals, count, guard, u, dword);
@@ -18441,7 +18456,7 @@ impl<'a> Lower<'a> {
                 let required = dword == dwords::Dword::Required;
                 self.typed_load_raw(site, src, index, off, count, u, word, required)?
             } else {
-                if !matches!(off, V::Const(0)) {
+                if !at_element {
                     return Err("a typed buffer load at an offset");
                 }
                 if uav {

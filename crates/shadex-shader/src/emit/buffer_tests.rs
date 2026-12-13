@@ -183,6 +183,28 @@ mod gpu {
         ]
     }
 
+    /// [`mubuf`] with the offset's own fields: `offen` (the offset in the
+    /// register `vaddr` adds), and `soffset` a scalar register (`128 + n`) or
+    /// the null one (`128`), which the encoding writes as `0x80`.
+    const fn mubuf_offset(
+        op: u8,
+        vdata: u8,
+        vaddr: u8,
+        srsrc: u8,
+        offen: bool,
+        soffset: u8,
+        byte_off: u16,
+    ) -> [u32; 2] {
+        [
+            0x38 << 26
+                | (op as u32 >> 7 & 1) << 25
+                | (op as u32 & 0x7F) << 18
+                | (offen as u32) << 12
+                | (byte_off as u32 & 0xFFF),
+            (soffset as u32) << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
     /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], s<soffset>`.
     const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
@@ -805,6 +827,68 @@ mod gpu {
         });
         // The place's word is read raw (its record); nothing of the view is.
         assert_eq!(ops.iter().filter(|o| *o == "rawBufferLoad.i32").count(), 3, "{ops:?}");
+        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "{ops:?}");
+    }
+
+    /// The rule that an access names its element and nothing else, as the
+    /// translation reads it: off the program's own fields — the access's
+    /// byte offset, the offset it adds from a register, and its own scalar
+    /// base — and never off the offset value built for the emitted module.
+    ///
+    /// There a constant is named by its number in the module's table, and
+    /// that number is not the value it names: the test `Const(0)` for a zero
+    /// refused nearly every typed load of the title at its first start
+    /// (4,815 programs dropped, the frame left with eleven draws), while
+    /// these tests passed, since the constants of a program this small began
+    /// with the zero.
+    #[test]
+    fn an_access_names_its_element_by_its_own_fields() {
+        // The typed load the body makes, as the IR has it.
+        fn at_its_element(body: &[u32]) -> bool {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(body);
+            words.push(S_ENDPGM);
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, false, 8).expect("ir::build");
+            let inst = p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.name() == "buffer_load_format_x")
+                .expect("the body's typed load");
+            super::super::lower::at_its_element(inst)
+        }
+        let load = |offen: bool, soffset: u8, byte_off: u16| {
+            mubuf_offset(0x00, 0, 5, 12, offen, soffset, byte_off)
+        };
+        assert!(at_its_element(&load(false, 128, 0)), "the element, with no offset at all");
+        assert!(!at_its_element(&load(false, 128, 4)), "a byte offset of its own");
+        assert!(!at_its_element(&load(true, 128, 0)), "an offset from a register");
+        assert!(!at_its_element(&load(false, 128 + 8, 0)), "a scalar base of its own");
+    }
+
+    /// A value the program makes before its typed load — a literal in a
+    /// register move, which takes the module's first constant — does not
+    /// change the load's lowering: the place is the element's, so the typed
+    /// view keeps it and no raw view is made.
+    #[test]
+    fn a_constant_made_before_the_load_does_not_hide_its_element() {
+        let mut body = vec![vop1(0x001, 6, 128 + 5)]; // v_mov_b32 v6, 5
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 480 * 4;
+        body.extend(descriptor);
+        body.extend(mubuf(0x00, 0, 5, 12, true, 0)); // format_x of the element
+        let (_, ops) = super::super::shader::recording(|| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert!(lowered.dword_views.is_empty(), "no raw view at the place");
+                assert!(lowered.offset_views.is_empty());
+                assert_eq!(
+                    lowered.typed_buffer_accesses.first(),
+                    Some(&("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None))
+                );
+            })
+        });
         assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "{ops:?}");
     }
 

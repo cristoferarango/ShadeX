@@ -197,6 +197,27 @@ fn dword_access(inst: &Inst) -> Option<Reach> {
     })
 }
 
+/// Whether `inst` names its element and nothing else: no offset in the
+/// instruction, none in a register it adds (`offen`), and no base of its own
+/// (`soffset`, the console's own offset, which the host's view begins at).
+///
+/// A typed access of DXIL places only a whole element, so an access with an
+/// offset has no typed lowering: at a place whose accesses are whole dwords
+/// the raw view is its lowering ([`Reach::Byte`]), and at any other place it
+/// is refused rather than written to the wrong element.
+///
+/// Read off the program's own fields, never off the offset value a lowering
+/// builds for the emitted module: there a constant is named by its number in
+/// the module's table, and that number is not the value it names (the first
+/// constant made is not necessarily a zero, so a test for one as `Const(0)`
+/// refused nearly every typed load of the title).
+pub(crate) fn at_its_element(inst: &Inst) -> bool {
+    let Fields::Buffer { offset, soffset, offen, .. } = &inst.fields else {
+        return false;
+    };
+    !*offen && *offset == 0 && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+}
+
 /// The byte offset `inst` adds to its element index, if the code fixes it:
 /// the instruction's own offset and a scalar offset that is a constant.
 /// `None` for one a register holds (nothing aligns it) and for the offset
