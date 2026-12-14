@@ -4762,22 +4762,28 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// Touches every page of a freshly mapped CPU-writable buffer so the first
-/// real fill does not soft-fault mid-frame.
+/// Mapped-page walks ([`touch_mapped_pages`]), since the start: calls, pages,
+/// bytes. The memory line reads them.
+pub(crate) static MAPPED_TOUCH: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Touches every page of a CPU-writable buffer so the first fill does not
+/// soft-fault mid-frame.
 ///
 /// Play hitches charged hundreds of ms to `Step::Fill` ("filling them") with
 /// tens of thousands of faults and zero layer guards: new 4 MiB scratch
 /// chunks first-touched page by page inside submission prep (~1k soft faults
-/// per chunk). Snapshot reuse already keeps buffers "already touched, so no
-/// page faults"; scratch from [`SPARE`] is the same. Only brand-new mappings
-/// need this walk, paid at allocation (list reset / first use), not under a
-/// present.
+/// per chunk). A chunk taken back from [`SPARE`] is walked too: the OS may
+/// have trimmed those pages while the chunk sat idle, and the next fill
+/// would fault them under the frame. The walk is a few milliseconds for
+/// 4 MiB and is paid when the chunk is taken, not under a present.
 fn touch_mapped_pages(data: *mut u8, size: u64) {
     const PAGE: usize = 4096;
     let len = size as usize;
     if data.is_null() || len == 0 {
         return;
     }
+    let mut pages = 0u64;
     // SAFETY: `data` is the Map pointer of a live upload/card-mapped buffer
     // of `size` bytes; a volatile read/write per page commits working-set
     // residency without changing the bytes the next fill will overwrite.
@@ -4786,6 +4792,7 @@ fn touch_mapped_pages(data: *mut u8, size: u64) {
         while at < len {
             let p = data.add(at);
             std::ptr::write_volatile(p, std::ptr::read_volatile(p));
+            pages += 1;
             match at.checked_add(PAGE) {
                 Some(next) if next > at => at = next,
                 _ => break,
@@ -4796,6 +4803,9 @@ fn touch_mapped_pages(data: *mut u8, size: u64) {
             std::ptr::write_volatile(last, std::ptr::read_volatile(last));
         }
     }
+    MAPPED_TOUCH[0].fetch_add(1, Ordering::Relaxed);
+    MAPPED_TOUCH[1].fetch_add(pages, Ordering::Relaxed);
+    MAPPED_TOUCH[2].fetch_add(size, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -4803,17 +4813,27 @@ fn touch_mapped_pages(data: *mut u8, size: u64) {
 fn touch_mapped_pages_walks_a_buffer_without_changing_its_bytes() {
     let mut buf = vec![0xA5u8; 8192 + 7];
     let before = buf.clone();
+    let calls = MAPPED_TOUCH[0].load(Ordering::Relaxed);
+    let pages = MAPPED_TOUCH[1].load(Ordering::Relaxed);
+    let bytes = MAPPED_TOUCH[2].load(Ordering::Relaxed);
     touch_mapped_pages(buf.as_mut_ptr(), buf.len() as u64);
     assert_eq!(buf, before);
+    assert!(MAPPED_TOUCH[0].load(Ordering::Relaxed) > calls);
+    assert!(MAPPED_TOUCH[1].load(Ordering::Relaxed) >= pages + 3);
+    assert!(MAPPED_TOUCH[2].load(Ordering::Relaxed) >= bytes + buf.len() as u64);
 }
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    // The guard ends with this statement, before the walk: 4 MiB is a few
+    // milliseconds and must not sit under the spare lock.
+    let spared = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+    if let Some(chunk) = spared {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        // The OS may have trimmed these pages while the chunk sat spare.
+        touch_mapped_pages(chunk.data as *mut u8, size);
         return Some(chunk);
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
