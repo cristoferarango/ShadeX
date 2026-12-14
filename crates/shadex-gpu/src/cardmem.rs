@@ -127,9 +127,16 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`], while
+    /// the use is at or under the target. Past the target the reserve is
+    /// [`RESERVE_LEAST`]: the full slack would ask the stream to give up
+    /// more while the card is already past its aim.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.used > self.target() {
+            RESERVE_LEAST
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 
     /// The use past which the system starts moving the layer's memory to
@@ -857,6 +864,20 @@ mod tests {
         // Large cards (≥ 9 GiB): thirty-second as before.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
         assert_eq!(f(10 << 30).target(), (10 << 30) - ((10 << 30) / 32));
+    }
+
+    #[test]
+    fn reserve_drops_to_the_least_when_use_is_past_the_target() {
+        let budget = 16 << 30;
+        let under = Figures { budget, system: budget, used: 0 };
+        assert_eq!(under.reserve(), RESERVE_MOST);
+        let at = Figures { budget, system: budget, used: under.target() };
+        assert_eq!(at.reserve(), RESERVE_MOST);
+        let over = Figures { budget, system: budget, used: under.target() + 1 };
+        assert_eq!(over.reserve(), RESERVE_LEAST);
+        // Under the target a mid-size card keeps a sixteenth, inside the clamp.
+        let mid = Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        assert_eq!(mid.reserve(), (8 << 30) / 16);
     }
 
     #[test]
