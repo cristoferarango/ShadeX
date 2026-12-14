@@ -1779,7 +1779,11 @@ fn release_empty_streaming_heaps() {
     }
     let Some(f) = crate::cardmem::figures() else { return };
     let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-    let excess = crate::cardmem::streaming_excess(heaps.saturating_sub(taken), f.used > f.target(), crate::cardmem::tight_budget());
+    let excess = crate::cardmem::streaming_excess(
+        heaps.saturating_sub(taken),
+        f.used > f.target(),
+        crate::cardmem::tight_budget(),
+    );
     if TRIED.swap(frame, Relaxed) == frame {
         return;
     }

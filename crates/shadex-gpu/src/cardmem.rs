@@ -894,7 +894,7 @@ mod tests {
         assert_eq!(streaming_excess(0, true, true), 0);
         assert_eq!(streaming_excess(RESERVE_LEAST, true, true), 0);
         assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), true, true), 32 << 20);
-        assert_eq!(streaming_excess((400 << 20), true, true), (400 << 20) - RESERVE_LEAST);
+        assert_eq!(streaming_excess(400 << 20, true, true), (400 << 20) - RESERVE_LEAST);
         // A card with room, or one still under its target, keeps the spare heap.
         assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), true, false), 0);
         assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), false, true), 0);
