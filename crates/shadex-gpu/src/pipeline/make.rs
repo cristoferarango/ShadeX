@@ -660,21 +660,27 @@ fn refresh_drawn_commit_guard() {
 /// Serializes [`refresh_drawn_commit_guard`].
 static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
-/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
-/// the log when it changes. Called with [`GUARD_REFRESH`] held.
+fn extended_hold_for(headroom: u64, physical: Option<u64>) -> bool {
+    headroom >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+        && !physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES)
+}
+
 fn apply_drawn_commit_guard(commit: &SystemCommit) {
+    apply_drawn_commit_guard_with(commit, crate::host::available_physical_ram());
+}
+
+/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// the log when it changes. The extended hold is stored on every sample:
+/// the pause flag starts clear and often stays clear, and returning before
+/// the store left the older drawn pipelines released for the whole run.
+fn apply_drawn_commit_guard_with(commit: &SystemCommit, physical: Option<u64>) {
     let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     let paused = drawn_commit_paused(was, commit.headroom());
+    EXTENDED_HOLD.store(extended_hold_for(commit.headroom(), physical), Ordering::Relaxed);
     if paused == was {
         return;
     }
     DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
-    let physical = crate::host::available_physical_ram();
-    EXTENDED_HOLD.store(
-        commit.headroom() >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
-            && !physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES),
-        Ordering::Relaxed,
-    );
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -3655,6 +3661,18 @@ mod tests {
         assert_eq!(drawn_resident_cap(history, most, None, None, ram), most);
         assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1), ram), most);
         assert_eq!(drawn_resident_cap(history, most, None, Some(16 * gib), Some(gib)), most);
+        assert!(extended_hold_for(16 * gib, Some(32 * gib)));
+        assert!(!extended_hold_for(6 * gib - 1, Some(32 * gib)));
+        assert!(!extended_hold_for(16 * gib, Some(gib)));
+        assert!(extended_hold_for(16 * gib, None));
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        EXTENDED_HOLD.store(false, Ordering::Relaxed);
+        apply_drawn_commit_guard_with(
+            &SystemCommit { used: gib, limit: 64 * gib, ceiling: 64 * gib },
+            Some(32 * gib),
+        );
+        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(EXTENDED_HOLD.load(Ordering::Relaxed), "a clear pause must still record the extended hold");
         assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib), ram), 100);
         let wide = drawn_resident_cap(history, most, None, Some(16 * gib), ram);
         assert!(wide > most && wide <= history, "{wide}");
