@@ -279,8 +279,18 @@ impl Pending {
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+        // An older drawn key is sampled again here, after the object exists, and
+        // is released when the 6 GiB margin or the free RAM floor is already gone.
+        let older = !compute && drawn_plan().older.contains(&self.key);
+        if older {
+            refresh_drawn_commit_guard();
+        }
+        let extended_ok = !older || EXTENDED_HOLD.load(Ordering::Relaxed);
+        let within_budget = resident_graphics_room();
         let keep_finished = always_keep
             || (made.is_some()
+                && extended_ok
+                && within_budget
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
@@ -481,11 +491,20 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 /// above the floor, so a reading near it does not switch the pause on and
 /// off every sample (#2446).
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
+/// Older drawn keys, past the recent window, stay resident only while this
+/// much physical RAM is still free. The recent window keeps the 4 GiB
+/// commit floor on its own.
+const DRAWN_PHYSICAL_FLOOR_BYTES: u64 = 2 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+/// Headroom still at or above 6 GiB, and physical RAM still above its floor,
+/// after the last sample. Older drawn keys are kept only while this holds,
+/// so the margin is read again after objects are created, not only when the
+/// cap is chosen.
+static EXTENDED_HOLD: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
@@ -542,6 +561,7 @@ pub(crate) fn drawn_resident_cap(
     most: usize,
     fixed: Option<usize>,
     headroom: Option<u64>,
+    physical: Option<u64>,
 ) -> usize {
     if let Some(n) = fixed {
         return n.min(history);
@@ -551,6 +571,9 @@ pub(crate) fn drawn_resident_cap(
         return window;
     };
     if headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES {
+        return window;
+    }
+    if physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES) {
         return window;
     }
     let spare = headroom - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
@@ -646,6 +669,12 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
         return;
     }
     DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
+    let physical = crate::host::available_physical_ram();
+    EXTENDED_HOLD.store(
+        commit.headroom() >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+            && !physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES),
+        Ordering::Relaxed,
+    );
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -671,26 +700,62 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+/// Pipelines whose first use in a measured session waited hundreds of
+/// milliseconds. They stay with the recent window even when they are not
+/// among the last draws, and only if the history actually contains them.
+const HITCH_DRAWN: &[&str] = &[
+    "7e90f399ec57d186f9afb71a15108587",
+    "cf5c2e5c190b74f4bcf9ad66d7d9f62f",
+    "d4e9d60ebbb3e8a9f904a588043e09e8",
+];
+
+struct DrawnPlan {
+    recent: std::collections::HashSet<String>,
+    older: std::collections::HashSet<String>,
+    pinned: std::collections::HashSet<String>,
+}
+
+fn drawn_plan() -> &'static DrawnPlan {
+    static PLAN: OnceLock<DrawnPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let headroom = SystemCommit::sample().map(|commit| commit.headroom());
+        let physical = crate::host::available_physical_ram();
+        let fixed = drawn_most_fixed();
+        let (_, _, _, history) = super::created::drawn_layers(0, 0, &[]);
+        let cap = drawn_resident_cap(history, drawn_kept_most(), fixed, headroom, physical);
+        let recent_n = if fixed.is_some() {
+            cap
+        } else {
+            drawn_kept_most().min(history)
+        };
+        let older_n = cap.saturating_sub(recent_n);
+        let pins: &[&str] = if fixed.is_some() { &[] } else { HITCH_DRAWN };
+        let (recent, older, pinned, history) = super::created::drawn_layers(recent_n, older_n, pins);
+        let kept = recent.len() + older.len() + pinned.len();
+        tracing::info!(
+            kept,
+            recent = recent.len(),
+            older = older.len(),
+            pinned = pinned.len(),
+            history,
+            left_to_blobs = history.saturating_sub(kept),
+            cap,
+            headroom_mib = headroom.map(|bytes| bytes >> 20),
+            physical_mib = physical.map(|bytes| bytes >> 20),
+            extended = EXTENDED_HOLD.load(Ordering::Relaxed),
+            "pipelines: drawn history kept resident while commit headroom and free RAM hold after each create; SHADEX_KEEP_DRAWN_PIPELINES=0 disables it, SHADEX_KEEP_DRAWN_MOST fixes the count"
+        );
+        DrawnPlan { recent, older, pinned }
+    })
+}
+
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let headroom = SystemCommit::sample().map(|commit| commit.headroom());
-            let (_, history) = super::created::drawn_most_recent(0);
-            let cap = drawn_resident_cap(history, drawn_kept_most(), drawn_most_fixed(), headroom);
-            let (drawn, history) = super::created::drawn_most_recent(cap);
-            tracing::info!(
-                count = drawn.len(),
-                history,
-                left_to_blobs = history.saturating_sub(drawn.len()),
-                cap,
-                headroom_mib = headroom.map(|bytes| bytes >> 20),
-                "pipelines: drawn history kept resident while commit headroom holds; the rest of that history is made from its blob at the first draw (SHADEX_KEEP_DRAWN_PIPELINES=0 disables it, SHADEX_KEEP_DRAWN_MOST fixes the count)"
-            );
-            drawn
-        })
-        .contains(key)
+    let plan = drawn_plan();
+    if plan.recent.contains(key) || plan.pinned.contains(key) {
+        return true;
+    }
+    plan.older.contains(key) && EXTENDED_HOLD.load(Ordering::Relaxed)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -755,6 +820,17 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// Unasked graphics keeps stop once the drawn plan, the in-play create cap
+/// and the world-load cap are all held. A draw that already asked still
+/// keeps its object ([`Pending::release_if_unasked`]).
+fn resident_graphics_room() -> bool {
+    let plan = drawn_plan();
+    let budget = (plan.recent.len() + plan.older.len() + plan.pinned.len()) as u64
+        + PLAY_CREATE_MAX
+        + WORLD_LOAD_MAX;
+    KEPT_FOR_DRAWS.load(Ordering::Relaxed) < budget
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -3573,12 +3649,14 @@ mod tests {
         let gib = 1u64 << 30;
         let history = 7_666usize;
         let most = DRAWN_KEPT_MOST;
-        assert_eq!(drawn_resident_cap(history, most, Some(0), Some(16 * gib)), 0);
-        assert_eq!(drawn_resident_cap(history, most, Some(3_000), Some(16 * gib)), 3_000);
-        assert_eq!(drawn_resident_cap(history, most, None, None), most);
-        assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1)), most);
-        assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib)), 100);
-        let wide = drawn_resident_cap(history, most, None, Some(16 * gib));
+        let ram = Some(32 * gib);
+        assert_eq!(drawn_resident_cap(history, most, Some(0), Some(16 * gib), ram), 0);
+        assert_eq!(drawn_resident_cap(history, most, Some(3_000), Some(16 * gib), ram), 3_000);
+        assert_eq!(drawn_resident_cap(history, most, None, None, ram), most);
+        assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1), ram), most);
+        assert_eq!(drawn_resident_cap(history, most, None, Some(16 * gib), Some(gib)), most);
+        assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib), ram), 100);
+        let wide = drawn_resident_cap(history, most, None, Some(16 * gib), ram);
         assert!(wide > most && wide <= history, "{wide}");
         let each = drawn_pipeline_bytes();
         let spare = 16 * gib - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;

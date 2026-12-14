@@ -818,6 +818,7 @@ pub(crate) fn quads() -> HashSet<String> {
 /// The history is appended in draw order, so it is read from its end: the
 /// last keys are what a session draws with (`make::drawn_before` keeps only
 /// those resident).
+#[allow(dead_code)]
 pub(crate) fn drawn_most_recent(most: usize) -> (HashSet<String>, usize) {
     let Some(dir) = super::blobs::dir() else {
         return (HashSet::new(), 0);
@@ -850,6 +851,67 @@ fn most_recent_in(bytes: &[u8], most: usize) -> (HashSet<String>, usize) {
         }
     }
     (keys, history.len())
+}
+
+/// The drawn history split from the last draw backward: the `recent` newest
+/// distinct keys, then up to `older` more, and any `pins` that occur
+/// anywhere in the history and are not already recent. A pin is not invented:
+/// a key absent from the file is left out. The fourth value is the number of
+/// distinct keys.
+pub(crate) fn drawn_layers(
+    recent: usize,
+    older: usize,
+    pins: &[&str],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>, usize) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashSet::new(), HashSet::new(), HashSet::new(), 0);
+    };
+    let Ok(bytes) = std::fs::read(dir.join(DRAWN_FILE)) else {
+        return (HashSet::new(), HashSet::new(), HashSet::new(), 0);
+    };
+    layers_in(&bytes, recent, older, pins)
+}
+
+fn layers_in(
+    bytes: &[u8],
+    recent: usize,
+    older: usize,
+    pins: &[&str],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>, usize) {
+    let (_, whole) = drawn_index(bytes);
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for line in bytes[..whole].split(|&b| b == b'\n').rev() {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() || !seen.insert(line.to_owned()) {
+            continue;
+        }
+        order.push(line.to_owned());
+    }
+    let history = order.len();
+    let mut recent_set = HashSet::new();
+    let mut older_set = HashSet::new();
+    for (i, key) in order.iter().enumerate() {
+        if i < recent {
+            recent_set.insert(key.clone());
+        } else if older_set.len() < older {
+            older_set.insert(key.clone());
+        }
+    }
+    let mut pinned = HashSet::new();
+    for pin in pins {
+        if !seen.contains(*pin) {
+            continue;
+        }
+        older_set.remove(*pin);
+        if !recent_set.contains(*pin) {
+            pinned.insert((*pin).to_owned());
+        }
+    }
+    (recent_set, older_set, pinned, history)
 }
 
 /// The keys of the drawn history, all of them (tests and tools; the resident
@@ -1232,6 +1294,15 @@ mod tests {
             assert!(kept.contains(&key(n)), "the most recent key {n} was dropped");
         }
         assert!(!kept.contains(&key(0)), "an old key was kept over a recent one");
+        let (recent, older, pinned, all) = layers_in(history.as_bytes(), 3, 2, &[&key(0), "absent"]);
+        assert_eq!(all, 10);
+        assert_eq!(recent.len(), 3);
+        assert!(recent.contains(&key(9)));
+        assert_eq!(older.len(), 2);
+        assert!(older.contains(&key(6)) && older.contains(&key(5)));
+        assert_eq!(pinned.len(), 1);
+        assert!(pinned.contains(&key(0)));
+        assert!(!older.contains(&key(0)));
         // A cap of zero keeps nothing, and a short history is kept whole.
         assert!(most_recent_in(history.as_bytes(), 0).0.is_empty());
         assert_eq!(most_recent_in(history.as_bytes(), 99).0.len(), 10);
