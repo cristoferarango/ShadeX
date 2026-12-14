@@ -2,7 +2,11 @@
 # ShadeX Series X PC — salida = el monitor (auto), DLSS scale, 30 base.
 # Source of truth for flags: ShadeX\tools\shadex-series-x.env (repo).
 
-param([switch]$Intro, [switch]$SeriesS, [switch]$Medir)
+# -Exe: the program to start (shadex.exe by default; a kept build such as
+# shadex.before-records8.exe for a measurement). -Sesion: names this run's
+# logs (logs\play-<Sesion>.log and logs\hitch-<Sesion>.log) so two measured
+# sessions never overwrite each other; empty keeps the usual logs\play.log.
+param([switch]$Intro, [switch]$SeriesS, [switch]$SeriesX, [switch]$Medir, [switch]$Comprobar, [string]$Exe = 'shadex.exe', [string]$Sesion = '')
 
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
@@ -381,12 +385,47 @@ New-Item -ItemType Directory -Force `
 $log = Join-Path $logs 'play.log'
 $logErr = "$log.err"
 
+if ($Sesion) {
+    $tag = ($Sesion -replace '[^A-Za-z0-9._-]', '-')
+    $log = Join-Path $logs "play-$tag.log"
+    $logErr = "$log.err"
+    # The hitch lines of this run, in a file of their own (the program reads
+    # this variable: `shadex_gpu::hitch`).
+    $env:SHADEX_HITCH_LOG = Join-Path $logs "hitch-$tag.log"
+    # Never overwrite an earlier session of the same name: it is kept beside
+    # the new one with the time it was written.
+    foreach ($f in @($log, $logErr, $env:SHADEX_HITCH_LOG)) {
+        if (Test-Path -LiteralPath $f) {
+            Move-Item -LiteralPath $f -Destination ("$f.prev-" + (Get-Date -Format 'yyyyMMdd_HHmmss')) -Force
+        }
+    }
+}
+
+# The program to start, which must be here.
+$program = Join-Path $bin $Exe
+
+if (-not (Test-Path -LiteralPath $program)) {
+    throw "no ${Exe} in ${bin}: the kept builds are shadex.before-records8.exe and shadex.before-tablas-grandes.exe"
+}
+
+$sha = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host ("exe: {0} ({1} bytes, SHA-256 {2}){3}" -f $Exe, (Get-Item -LiteralPath $program).Length, $sha,
+    $(if ($Sesion) { ", session $Sesion" } else { '' }))
+
 Set-Location $here
 
 $args_ = @('run', "`"$title`"", '--execute')
 
+if ($SeriesS -and $SeriesX) {
+    throw "-SeriesX and -SeriesS are both set. One launcher, one console."
+}
+# Passed on the command line so it wins over menu_style.ini. Without either
+# switch the program keeps its old rule: the menu, and Series X if the menu
+# never chose.
 if ($SeriesS) {
     $args_ += @('--console', 'series-s')
+} elseif ($SeriesX) {
+    $args_ += @('--console', 'series-x')
 }
 
 if ($opt['stream_budget'] -ne 'default') {
@@ -414,7 +453,17 @@ if (Test-Path -LiteralPath $buildFile) {
     Write-Host 'ShadeX v1.0.1 - github.com/cristoferarango/ShadeX'
 }
 
-Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+if ($SeriesS) {
+    $consoleSay = "Xbox Series S, from -SeriesS (overrides menu_style.ini)"
+} elseif ($SeriesX) {
+    $consoleSay = "Xbox Series X, from -SeriesX (overrides menu_style.ini)"
+} else {
+    $consoleSay = "the menu in menu_style.ini, or Xbox Series X if that file never chose"
+}
+Write-Host "console: $consoleSay"
+Write-Host "exe: $Exe"
+Write-Host "sha256: $sha"
+Write-Host "game: $title"
 $fgSay = if ($opt['frame_generation'] -eq 'auto') { 'auto' } else { $opt['frame_generation'] }
 Write-Host "look high (GI Ray Traced), cap=$($opt['frame_rate']) + FG $fgSay (generador $($opt['frame_generator']))"
 if ($monitor) {
@@ -437,18 +486,62 @@ if ($opt['card_budget'] -ne 'default') {
 Write-Host "options.ini: $($opt['frame_rate']) fps, stream=$($opt['stream_budget']), card=$($opt['card_budget']), monitor=$($opt['monitor']), scale=$($opt['upscaler_mode'])"
 Write-Host "log: $log"
 
+$heap = 0
 try {
-    $nv = & (Join-Path $bin 'shadex.exe') nv-profile 2>&1 | Out-String
-    $heap = if ($nv -match 'shader heap (\d+) MiB') { [int]$matches[1] } else { 0 }
-    if ($heap -gt 0 -and $heap -lt 1024) {
-        Write-Warning "NVIDIA shader heap is still $heap MiB. Run 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once (as Administrator), then relaunch."
-    }
+    $nv = & $program nv-profile 2>&1 | Out-String
+    if ($nv -match 'shader heap (\d+) MiB') { $heap = [int]$matches[1] }
 } catch {
-    # ignore; game can still start
+    $heap = 0
+}
+
+# The clean candidate carries a stamp: SHA-256, the commit built into the
+# binary, and the console this launcher is allowed to start. A mismatch
+# refuses to start. shadex.exe has no stamp and is unchanged.
+if ($Exe -eq 'shadex.candidato-sin-b1.exe') {
+    $stampPath = "$program.stamp"
+    if (-not (Test-Path -LiteralPath $stampPath)) {
+        throw "no stamp beside $Exe"
+    }
+    $stamp = @{}
+    Get-Content -LiteralPath $stampPath | ForEach-Object {
+        if ($_ -match '^([^=]+)=(.*)$') { $stamp[$matches[1].Trim()] = $matches[2].Trim() }
+    }
+    if ($sha -ne $stamp['sha256']) {
+        throw "SHA-256 of $Exe is $sha; the stamp says $($stamp['sha256'])"
+    }
+    $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($program))
+    if (-not $ascii.Contains($stamp['commit'])) {
+        throw "$Exe does not contain commit $($stamp['commit'])"
+    }
+    if ($stamp['absent'] -and $ascii.Contains($stamp['absent'])) {
+        throw "$Exe contains excluded commit $($stamp['absent'])"
+    }
+    if ($SeriesS -or -not $SeriesX -or ($args_ -notcontains 'series-x')) {
+        throw "$Exe starts only as Series X: -SeriesX puts --console series-x on the command line, which wins over menu_style.ini"
+    }
+    if ($stamp['console'] -ne 'series-x') {
+        throw "stamp console is $($stamp['console']); this launcher requires series-x"
+    }
+    if ($heap -lt 1024) {
+        throw "NVIDIA shader heap for $Exe is $heap MiB. It has to be the ShadeX profile at 2048 MiB before Series X starts this build."
+    }
+    Write-Host "verified: sha256 $sha"
+    Write-Host "verified: commit $($stamp['commit']) (includes $($stamp['includes']); $($stamp['absent']) is not in the binary)"
+    Write-Host "verified: console Xbox Series X, from --console series-x (wins over menu_style.ini)"
+    Write-Host "verified: NVIDIA shader heap $heap MiB"
+} elseif ($heap -gt 0 -and $heap -lt 1024) {
+    Write-Warning "NVIDIA shader heap is still $heap MiB. Run 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once (as Administrator), then relaunch."
+} elseif ($heap -eq 0) {
+    Write-Warning "$Exe is in no NVIDIA profile (the driver's 512 MiB shader heap, its default DXCache)."
+}
+
+if ($Comprobar) {
+    Write-Host "comprobar: ok, the game was not started"
+    exit 0
 }
 
 $p = Start-Process `
-    -FilePath (Join-Path $bin 'shadex.exe') `
+    -FilePath $program `
     -ArgumentList $args_ `
     -NoNewWindow `
     -PassThru `
@@ -456,6 +549,35 @@ $p = Start-Process `
     -RedirectStandardError $logErr
 
 $null = $p.Handle
+
+# Kernel trace of the freezes, already set up elevated. A missing task does
+# not stop the game. The watcher keeps a circular buffer and writes an ETL
+# two seconds after each frame of 250 ms or more.
+if ($Exe -eq 'shadex.candidato-sin-b1.exe') {
+    $taskOk = $false
+    try {
+        schtasks /Query /TN ShadeXCaptura /FO LIST 2>$null | Out-Null
+        $taskOk = $LASTEXITCODE -eq 0
+    } catch {
+        $taskOk = $false
+    }
+    if ($taskOk) {
+        $pedido = Join-Path $logs 'captura-pedido.txt'
+        $out = Join-Path $logs 'congelamientos'
+        $hitchFile = if ($env:SHADEX_HITCH_LOG) { $env:SHADEX_HITCH_LOG } else { Join-Path $logs 'hitch.log' }
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+        @(
+            "pid=$($p.Id)",
+            "hitch=$hitchFile",
+            "out=$out"
+        ) | Set-Content -LiteralPath $pedido -Encoding ascii
+        schtasks /Run /TN ShadeXCaptura | Out-Null
+        Write-Host "capture: circular kernel trace armed (dumps in logs\congelamientos)"
+    } else {
+        Write-Host "capture: ShadeXCaptura is not installed, so this run has no kernel trace"
+    }
+}
+
 $p.WaitForExit()
 
 if (Test-Path -LiteralPath $logErr) {
@@ -464,7 +586,11 @@ if (Test-Path -LiteralPath $logErr) {
 }
 
 if ($Medir) {
-    Copy-Item -LiteralPath $log -Destination (Join-Path $logs ("medicion-" + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log'))
+    $who = if ($Sesion) { $Sesion } else { ($Exe -replace '\.exe$', '') }
+    Copy-Item -LiteralPath $log -Destination (Join-Path $logs ("medicion-$who-" + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log'))
+    if ($env:SHADEX_HITCH_LOG -and (Test-Path -LiteralPath $env:SHADEX_HITCH_LOG)) {
+        Copy-Item -LiteralPath $env:SHADEX_HITCH_LOG -Destination (Join-Path $logs ("medicion-$who-" + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.hitch.log'))
+    }
 }
 
 Write-Host "exit $($p.ExitCode)"

@@ -776,7 +776,7 @@ function Format-Bytes($mb) {
                     Content="Abrir carpeta del paquete" FontSize="12.5"/>
             <Border Background="{StaticResource Surface}" CornerRadius="6" Padding="10,8" Margin="0,6,0,0">
               <StackPanel>
-                <TextBlock x:Name="VersionLabel" Text="v1.0.31" FontSize="13" FontWeight="Bold"/>
+                <TextBlock x:Name="VersionLabel" Text="v1.0.32" FontSize="13" FontWeight="Bold"/>
                 <TextBlock x:Name="VersionSub" Text="Series X PC" Style="{StaticResource Whisper}" Margin="0,2,0,0"/>
               </StackPanel>
             </Border>
