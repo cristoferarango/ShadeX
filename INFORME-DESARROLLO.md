@@ -1,12 +1,10 @@
 # ShadeX — Informe de desarrollo
 
-Actualizado: 2026-12-14 (557f80fa25d1)
+Actualizado: 2026-12-14 (95f4874c8016)
 
 ## Fase actual
 
-**Fase 1** avanzada: residencia + `EXTENDED_HOLD` + prioridad aprendida (espera/frecuencia). **Fase 2** con captura ETL operativa; causa de page-fault storms pendiente de traza de partida.
-
-Fases 3–8 aún no abiertas.
+**Fase 7 (fidelidad)** en curso: corrección RGB565 de reflejos/GI instalada. **Fase 1** validada en partida (`extended=true`, 0 esperas de pipeline). **Fase 2**: ETL de partida existen; storms de soft faults siguen (presentador no es el hilo culpable).
 
 ## Restricciones vigentes
 
@@ -27,9 +25,10 @@ Fases 3–8 aún no abiertas.
 
 | Problema | Estado |
 | --- | --- |
-| Congelamientos ~1 s con 625 565 / 542 033 page faults | Sin ETL de esa partida; causa de código aún no nombrada |
-| Validación en juego de `557f80fa25d1` | Instalado; no jugado todavía |
+| Congelamientos con cientos de miles de soft faults | ETL capturados; presentador no culpa; falta stack→función |
+| Azules en borde del agua de noche | Corregido en fuente (`95f4874`); pendiente revalidar en partida |
 | Crecimiento de asked-keeps durante partidas largas | Desalojo seguro aún no implementado |
+| 30 FPS sostenidos (mediana partida ~23,5) | Abierto; pipelines ya no son la causa principal |
 | Oscuridad / reflejos / GI | Fase 7, sin empezar |
 | Escenas 8 000+ draws ~21 fps | Fase 3–4, tras estabilizar pipelines + memoria |
 
