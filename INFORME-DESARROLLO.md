@@ -1,12 +1,12 @@
 # ShadeX — Informe de desarrollo
 
-Actualizado: 2026-12-14
+Actualizado: 2026-12-14 (557f80fa25d1)
 
 ## Fase actual
 
-**Fase 1** (gestor adaptativo de pipelines) en curso, con captura ETL de **Fase 2** operativa para la próxima partida.
+**Fase 1** avanzada: residencia + `EXTENDED_HOLD` + prioridad aprendida (espera/frecuencia). **Fase 2** con captura ETL operativa; causa de page-fault storms pendiente de traza de partida.
 
-No se ha abierto todavía la Fase 3 (shaders/GPU), 4 (CPU), 5 (RAM/VRAM), 6 (30 FPS), 7 (fidelidad) ni 8 (Ultra Realism).
+Fases 3–8 aún no abiertas.
 
 ## Restricciones vigentes
 
@@ -28,8 +28,7 @@ No se ha abierto todavía la Fase 3 (shaders/GPU), 4 (CPU), 5 (RAM/VRAM), 6 (30 
 | Problema | Estado |
 | --- | --- |
 | Congelamientos ~1 s con 625 565 / 542 033 page faults | Sin ETL de esa partida; causa de código aún no nombrada |
-| Validación en juego de `ed1c247` / siguiente candidato | No jugado todavía |
-| Prioridad automática sin hashes fijos | Implementada en fuente (espera + frecuencia); pendiente commit/build/instalación |
+| Validación en juego de `557f80fa25d1` | Instalado; no jugado todavía |
 | Crecimiento de asked-keeps durante partidas largas | Desalojo seguro aún no implementado |
 | Oscuridad / reflejos / GI | Fase 7, sin empezar |
 | Escenas 8 000+ draws ~21 fps | Fase 3–4, tras estabilizar pipelines + memoria |
@@ -49,7 +48,8 @@ No se ha abierto todavía la Fase 3 (shaders/GPU), 4 (CPU), 5 (RAM/VRAM), 6 (30 
 
 ## Commits relevantes (candidato)
 
-- `ed1c24717663` — margen extendido anotado aunque la pausa no cambie (instalado).
+- `557f80fa25d1` — prioridad por espera/frecuencia; pruebas de residencia; informe (instalado).
+- `ed1c24717663` — margen extendido anotado aunque la pausa no cambie.
 - `40d3d4991598` — typed element.
 - `8a8f9f337a01` / `f4a4a02` / `c00bcd9` — cadena previa.
 
@@ -58,14 +58,15 @@ No se ha abierto todavía la Fase 3 (shaders/GPU), 4 (CPU), 5 (RAM/VRAM), 6 (30 
 | Archivo | SHA256 / commit |
 | --- | --- |
 | `shadex.exe` | `D1E7F328…` (respaldo) |
-| `shadex.candidato-sin-b1.exe` | `80A6DB23…` / `ed1c24717663` (instalado; aún no jugado) |
+| `shadex.candidato-sin-b1.exe` | `E0FD01E5…` / `557f80fa25d1` (instalado; no jugado) |
 
 ## Pruebas
 
-- `drawn_residency_is_decided_before_any_object_exists` — OK (5 489 con margen; no con 3/5 GiB ni 1 GiB RAM; histéresis; asked no se libera).
-- `priority_pins_rank_waits_then_frequency_without_inventing_keys` — pendiente de ejecutar tras el cambio.
-- Captura controlada sin juego — ETL existe y es legible.
-- Equivalencia gráfica / FPS de `ed1c247` — sin partida.
+- `drawn_residency_is_decided_before_any_object_exists` — OK.
+- `priority_pins_rank_waits_then_frequency_without_inventing_keys` — OK.
+- Captura controlada sin juego — ETL existe y es legible; límites 8 dumps / cooldown 45 s / poda 12.
+- `-Comprobar` del candidato nuevo — OK.
+- Equivalencia gráfica / FPS — sin partida todavía.
 
 ## Métricas (última partida jugada: `40d3d49`, no `ed1c247`)
 
