@@ -63,6 +63,10 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Created by the title after the render phases, while it is playing:
+    /// made and kept from that creation, so the first draw does not rebuild
+    /// the live object on the title thread ([`created`]).
+    play: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -108,6 +112,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            play: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -129,6 +134,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            play: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -198,6 +204,11 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // One the title created while playing ([`created`]): same keep as the
+        // world's load. Without it the worker
+        // that runs this after a warm release only passes the blob over, and
+        // the draw builds the live object while the title waits.
+        let play = !compute && kept_under_commit_guard(self.play.load(Ordering::Relaxed), commit_low);
         // `SHADEX_KEEP_GRAPHICS_PIPELINES` holds every graphics pipeline made
         // for the whole run, and one run made 87,132 of them resident: 11.7 GB
         // of the process's private memory, the size of the blobs on disk, for
@@ -208,7 +219,7 @@ impl Pending {
         // milliseconds, so the guard costs a little of the title's thread and
         // not a fault.
         let always_keep = compute || kept_by_choice(commit_low);
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || play;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -1847,9 +1858,12 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`SHADEX_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
-    // unless the title created it during its world's load: a blob on disk
-    // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    // unless the title created it during its world's load or while playing:
+    // a blob on disk is not a live pipeline, so that one is made and kept now.
+    if queue_skips_warmed(
+        p.warmed.load(Ordering::Relaxed),
+        p.world.load(Ordering::Relaxed) || p.play.load(Ordering::Relaxed),
+    ) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1858,9 +1872,10 @@ fn queue(p: &Arc<Pending>) {
 }
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
-/// its blob and released, unless it is kept for the world's load.
-fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
-    warmed && !world
+/// its blob and released, unless `keep` says this creation must become a
+/// live pipeline now (the world's load, or a creation while playing).
+fn queue_skips_warmed(warmed: bool, keep: bool) -> bool {
+    warmed && !keep
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1887,6 +1902,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
+    }
+    // The world-load window closes when the render phases are built. A
+    // pipeline the title creates after that, while playing, is one it is
+    // about to draw. Left warmed, [`queue`] skips it and the draw builds the
+    // live object inside [`wait_for`], on the title thread: measured creates
+    // from an existing blob took 80–480 ms there, and a burst of new keys
+    // (frame 5889, queue draining from 165) held the frame for most of a
+    // second. Marked here, the workers start that create at the title's
+    // creation, and the draw finds the object made or already under way.
+    // The cap bounds creations that are never drawn. One a draw does ask for
+    // is kept either way once `asked` is set (`release_if_unasked`).
+    if !p.computes() && in_play(HOLD.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed)) && play_admits(&p)
+    {
+        p.play.store(true, Ordering::Relaxed);
     }
     queue(&p);
     // `SHADEX_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1945,6 +1974,42 @@ fn world_load_admits(p: &Pending) -> bool {
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
 fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+}
+
+/// Creations while playing marked to become a live pipeline at the title's
+/// creation ([`play_admits`]). One a draw asks for stays resident either way;
+/// this bounds the ones created and never drawn. 1,024 objects at the
+/// measured ~134 KB of driver memory each is about 130 MB, and the commit
+/// guard below pauses the mark when Windows headroom is under 4 GiB.
+const PLAY_CREATE_MAX: u64 = 1024;
+
+static PLAY_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether one more creation while playing may be marked to keep.
+fn play_admits(p: &Pending) -> bool {
+    if p.play.load(Ordering::Relaxed) {
+        return true;
+    }
+    let marked = PLAY_MARKED.load(Ordering::Relaxed);
+    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if !play_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+        return false;
+    }
+    PLAY_MARKED.fetch_add(1, Ordering::Relaxed) < PLAY_CREATE_MAX
+}
+
+/// [`play_admits`] for `marked` creations so far and the commit guard.
+fn play_may_mark(marked: u64, commit_low: bool) -> bool {
+    kept_under_commit_guard(marked < PLAY_CREATE_MAX, commit_low)
+}
+
+/// Whether a creation now is the title playing, after the render phases:
+/// the menu's hold is over and the phases are built. The world's load is
+/// the window before that ([`in_world_load`]).
+fn in_play(hold: bool, phases_done: bool) -> bool {
+    !hold && phases_done
 }
 
 /// Whether `SHADEX_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -3554,11 +3619,24 @@ mod tests {
     }
 
     #[test]
-    fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
+    fn a_warmed_pipeline_is_queued_again_only_when_this_creation_keeps_it() {
         assert!(!queue_skips_warmed(false, false));
         assert!(!queue_skips_warmed(false, true));
+        // Warmed and not marked: the first draw builds the live object.
         assert!(queue_skips_warmed(true, false));
+        // Marked for the world's load or for a creation while playing.
         assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn play_creations_are_marked_only_after_the_phases_and_under_the_cap() {
+        assert!(!in_play(true, true));
+        assert!(!in_play(false, false));
+        assert!(in_play(false, true));
+        assert!(play_may_mark(0, false));
+        assert!(play_may_mark(PLAY_CREATE_MAX - 1, false));
+        assert!(!play_may_mark(PLAY_CREATE_MAX, false));
+        assert!(!play_may_mark(0, true));
     }
 
     #[test]
