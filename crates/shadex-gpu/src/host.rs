@@ -4761,6 +4761,51 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Touches every page of a freshly mapped CPU-writable buffer so the first
+/// real fill does not soft-fault mid-frame.
+///
+/// Play hitches charged hundreds of ms to `Step::Fill` ("filling them") with
+/// tens of thousands of faults and zero layer guards: new 4 MiB scratch
+/// chunks first-touched page by page inside submission prep (~1k soft faults
+/// per chunk). Snapshot reuse already keeps buffers "already touched, so no
+/// page faults"; scratch from [`SPARE`] is the same. Only brand-new mappings
+/// need this walk, paid at allocation (list reset / first use), not under a
+/// present.
+fn touch_mapped_pages(data: *mut u8, size: u64) {
+    const PAGE: usize = 4096;
+    let len = size as usize;
+    if data.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `data` is the Map pointer of a live upload/card-mapped buffer
+    // of `size` bytes; a volatile read/write per page commits working-set
+    // residency without changing the bytes the next fill will overwrite.
+    unsafe {
+        let mut at = 0usize;
+        while at < len {
+            let p = data.add(at);
+            std::ptr::write_volatile(p, std::ptr::read_volatile(p));
+            match at.checked_add(PAGE) {
+                Some(next) if next > at => at = next,
+                _ => break,
+            }
+        }
+        if len > 1 {
+            let last = data.add(len - 1);
+            std::ptr::write_volatile(last, std::ptr::read_volatile(last));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn touch_mapped_pages_walks_a_buffer_without_changing_its_bytes() {
+    let mut buf = vec![0xA5u8; 8192 + 7];
+    let before = buf.clone();
+    touch_mapped_pages(buf.as_mut_ptr(), buf.len() as u64);
+    assert_eq!(buf, before);
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -4771,6 +4816,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
+    touch_mapped_pages(data, size);
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -13564,6 +13610,7 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
+        touch_mapped_pages(data, size);
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -13619,6 +13666,7 @@ impl HostList {
         let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
+            touch_mapped_pages(data, len);
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
