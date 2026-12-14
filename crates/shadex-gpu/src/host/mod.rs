@@ -4769,45 +4769,44 @@ pub(crate) static MAPPED_TOUCH: [std::sync::atomic::AtomicU64; 3] =
 /// Scratch chunks taken from [`SPARE`] (walked when they were made).
 static SCRATCH_FROM_SPARE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Touches every page of a CPU-writable buffer so the first fill does not
-/// soft-fault mid-frame.
+/// Brings every page of a CPU-writable buffer into the working set ahead of
+/// its first fill, without reading or writing its bytes.
 ///
 /// Play hitches charged hundreds of ms to `Step::Fill` ("filling them") with
 /// tens of thousands of faults and zero layer guards: new 4 MiB scratch
 /// chunks first-touched page by page inside submission prep (~1k soft faults
 /// per chunk). A chunk taken back from [`SPARE`] is not walked again: it
-/// was walked when it was made. The walk is a few milliseconds for 4 MiB
-/// and is paid when the mapping is created, not under a present.
+/// was walked when it was made.
 ///
-/// [`Host::upload_buffer`] walks every new upload mapping (a list upload, a
-/// texture or piece arena, staging on the upload heap). Card scratch is
-/// walked from [`take_chunk`] and an oversized scratch. A card-mapped copy
-/// that is not scratch is left to the write that fills it.
+/// Only memory never touched since its heap was made (or newly committed) is
+/// passed here: [`crate::heaps::buffer_told`] and [`Host::upload_buffer`]
+/// skip pieces handed out before. The earlier user-mode walk (a volatile
+/// read and write per 4 KiB page) ran on write-combined upload memory and
+/// cost hundreds of ms for a large mapping; [`PrefetchVirtualMemory`] asks
+/// the system for the pages kernel-side in one call, leaving the bytes alone.
 pub(crate) fn touch_mapped_pages(data: *mut u8, size: u64) {
-    const PAGE: usize = 4096;
     let len = size as usize;
     if data.is_null() || len == 0 {
         return;
     }
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const MOST: usize = 64 << 20;
+    let start = data as usize;
+    let end = start.saturating_add(len);
+    let mut at = start;
     let mut pages = 0u64;
-    // SAFETY: `data` is the Map pointer of a live upload/card-mapped buffer
-    // of `size` bytes; a volatile read/write per page commits working-set
-    // residency without changing the bytes the next fill will overwrite.
-    unsafe {
-        let mut at = 0usize;
-        while at < len {
-            let p = data.add(at);
-            std::ptr::write_volatile(p, std::ptr::read_volatile(p));
-            pages += 1;
-            match at.checked_add(PAGE) {
-                Some(next) if next > at => at = next,
-                _ => break,
-            }
-        }
-        if len > 1 {
-            let last = data.add(len - 1);
-            std::ptr::write_volatile(last, std::ptr::read_volatile(last));
-        }
+    while at < end {
+        let n = (end - at).min(MOST);
+        let entry = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: at as *mut _,
+            NumberOfBytes: n,
+        };
+        // SAFETY: our own live buffer mapping and a range inside it; the
+        // call only brings its pages into the working set.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) };
+        pages += n.div_ceil(4096) as u64;
+        at += n;
     }
     MAPPED_TOUCH[0].fetch_add(1, Ordering::Relaxed);
     MAPPED_TOUCH[1].fetch_add(pages, Ordering::Relaxed);
@@ -15576,7 +15575,7 @@ impl Host {
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
-        if let Some(buffer) = crate::heaps::buffer(
+        if let Some((buffer, fresh)) = crate::heaps::buffer_told(
             &self.device,
             crate::heaps::Kind::Upload,
             pool,
@@ -15588,7 +15587,12 @@ impl Host {
             // SAFETY: a live upload buffer, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
                 let cpu = data.cast();
-                touch_mapped_pages(cpu, size.max(1));
+                // A piece handed out before is already in the working set:
+                // walking every mapping again read 712 GB of write-combined
+                // memory in 15 minutes of play.
+                if fresh {
+                    touch_mapped_pages(cpu, size.max(1));
+                }
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, cpu));
             }

@@ -102,11 +102,35 @@ struct Heap<T = ID3D12Heap> {
     free: Free,
     /// When this Card heap became fully empty (spare). Cleared on take.
     empty_since: Option<u64>,
+    /// One bit per 64 KiB step: whether it was ever handed out since this
+    /// heap was made (so its pages were brought into the working set once).
+    touched: Vec<u64>,
 }
 
 impl<T> Heap<T> {
     fn empty(&self) -> bool {
         self.free.empty(HEAP)
+    }
+
+    /// Marks the steps of the piece `[at, at + len)` as handed out; returns
+    /// whether any of them had never been touched since the heap was made.
+    fn mark_touched(&mut self, at: u64, len: u64) -> bool {
+        let steps = (HEAP / STEP) as usize;
+        if self.touched.len() < steps.div_ceil(64) {
+            self.touched.resize(steps.div_ceil(64), 0);
+        }
+        let first = (at / STEP) as usize;
+        let last = ((at + len).div_ceil(STEP) as usize).min(steps);
+        let mut fresh = false;
+        for step in first..last {
+            let word = &mut self.touched[step / 64];
+            let bit = 1u64 << (step % 64);
+            if *word & bit == 0 {
+                fresh = true;
+                *word |= bit;
+            }
+        }
+        fresh
     }
 }
 
@@ -244,7 +268,8 @@ unsafe impl Send for Pool {}
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum HeapRequest<T> {
-    Existing(T, usize, u64),
+    /// The heap, its number, the offset and whether the piece is fresh.
+    Existing(T, usize, u64, bool),
     Grow(u64),
 }
 
@@ -266,7 +291,8 @@ impl<T: Clone> Pool<T> {
         {
             h.free.take(at, n, len);
             h.empty_since = None;
-            return Some(HeapRequest::Existing(h.heap.clone(), i, at));
+            let fresh = h.mark_touched(at, len);
+            return Some(HeapRequest::Existing(h.heap.clone(), i, at, fresh));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
     }
@@ -298,9 +324,9 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once can make a heap each.
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, bool)> {
     let attempt = match pools()[kind as usize].request(len, Instant::now)? {
-        HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
+        HeapRequest::Existing(heap, number, at, fresh) => return Some((heap, number, at, fresh)),
         HeapRequest::Grow(attempt) => attempt,
     };
     let desc = D3D12_HEAP_DESC {
@@ -348,11 +374,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap {
+    let mut made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
         empty_since: None,
+        touched: Vec::new(),
     };
+    made.mark_touched(0, len);
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -370,7 +398,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if recovered {
         tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
     }
-    Some((heap, number, 0))
+    Some((heap, number, 0, true))
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -508,8 +536,23 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    buffer_told(device, kind, pool, size, state, flags).map(|(buffer, _)| buffer)
+}
+
+/// [`buffer`], and whether its piece is fresh (none of its 64 KiB steps was
+/// handed out since the heap was made: its pages have never been in the
+/// working set, so CPU-visible memory wants a prefetch before its first fill).
+#[track_caller]
+pub(crate) fn buffer_told(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(ID3D12Resource, bool)> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, fresh) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -561,7 +604,7 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, fresh))
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
@@ -612,7 +655,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, _fresh) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -704,7 +747,12 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP), empty_since: None })],
+            heaps: vec![Some(Heap {
+                heap: 17u8,
+                free: Free::first_taken(HEAP, HEAP),
+                empty_since: None,
+                touched: Vec::new(),
+            })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -721,16 +769,19 @@ mod tests {
         assert_eq!(pool.creation.failed(failed_retry, OOM, || first_due), None);
         assert_eq!(pool.creation.failed(old_oom, OOM, unexpected_clock), None);
 
-        let reuse = |pool: &mut Pool<u8>| {
+        let reuse = |pool: &mut Pool<u8>, fresh: bool| {
             pool.heaps[0].as_mut().unwrap().free.give_back(STEP, STEP);
-            assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(17, 0, STEP)));
+            assert_eq!(
+                pool.request(STEP, unexpected_clock),
+                Some(HeapRequest::Existing(17, 0, STEP, fresh))
+            );
         };
-        reuse(&mut pool);
+        reuse(&mut pool, true);
         let next_due = first_due + HEAP_RETRY_DELAY;
         assert_eq!(pool.request(STEP, || next_due - Duration::from_millis(1)), None);
         let active = growth(&mut pool, next_due);
         assert!(!pool.creation.succeeded(old_success));
-        reuse(&mut pool);
+        reuse(&mut pool, false);
         assert_eq!(pool.request(STEP, unexpected_clock), None);
         assert!(pool.creation.succeeded(active));
         assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Grow(active)));
