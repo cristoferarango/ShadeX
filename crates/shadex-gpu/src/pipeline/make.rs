@@ -516,6 +516,56 @@ fn keep_drawn_pipelines_enabled() -> bool {
 /// could only grow as play drew more.
 const DRAWN_KEPT_MOST: usize = 2_048;
 
+/// One kept graphics pipeline, from a measurement on this machine: 5,401 keys
+/// held about 0.7 GB for the run. The resident cap spends commit headroom
+/// above the 6 GiB floor at this size, and stops. It is not a target to fill.
+fn drawn_pipeline_bytes() -> u64 {
+    (7 * (1u64 << 30) / 10) / 5_401
+}
+
+/// How many keys of the drawn history stay resident.
+///
+/// `fixed` is `SHADEX_KEEP_DRAWN_MOST` when it is set, and then it is the
+/// whole decision. Otherwise `most` (the recent window, 2,048) is what stays
+/// when commit headroom is under 6 GiB or could not be read. At or above that
+/// floor, older drawn keys are kept as well, as many as the headroom above
+/// the floor holds at [`drawn_pipeline_bytes`], and never more than
+/// `history`. Pipelines the title created and never drew are not in
+/// `history`: the catalog stays on disk.
+///
+/// The choice to keep previously drawn pipelines when memory allows, rather
+/// than only a fixed recent window, follows vodka's drawn-tier preload
+/// (skuza-oss/vodka, GPL-3.0, `TIER_DRAWN` / `preload_floor_for`). The byte
+/// cost and the 6 GiB floor are this tree's.
+pub(crate) fn drawn_resident_cap(
+    history: usize,
+    most: usize,
+    fixed: Option<usize>,
+    headroom: Option<u64>,
+) -> usize {
+    if let Some(n) = fixed {
+        return n.min(history);
+    }
+    let window = most.min(history);
+    let Some(headroom) = headroom else {
+        return window;
+    };
+    if headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES {
+        return window;
+    }
+    let spare = headroom - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+    let fit = usize::try_from(spare / drawn_pipeline_bytes()).unwrap_or(usize::MAX);
+    history.min(window.max(fit))
+}
+
+/// `SHADEX_KEEP_DRAWN_MOST` when the variable is a number. Unset leaves the
+/// cap to [`drawn_resident_cap`].
+fn drawn_most_fixed() -> Option<usize> {
+    std::env::var("SHADEX_KEEP_DRAWN_MOST")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
 /// The cap [`drawn_before`] applies: [`DRAWN_KEPT_MOST`], or what
 /// `SHADEX_KEEP_DRAWN_MOST` says (0 keeps none of the history).
 fn drawn_kept_most() -> usize {
@@ -626,13 +676,17 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let (drawn, history) = super::created::drawn_most_recent(drawn_kept_most());
+            let headroom = SystemCommit::sample().map(|commit| commit.headroom());
+            let (_, history) = super::created::drawn_most_recent(0);
+            let cap = drawn_resident_cap(history, drawn_kept_most(), drawn_most_fixed(), headroom);
+            let (drawn, history) = super::created::drawn_most_recent(cap);
             tracing::info!(
                 count = drawn.len(),
                 history,
                 left_to_blobs = history.saturating_sub(drawn.len()),
-                most = drawn_kept_most(),
-                "pipelines: the most recently drawn graphics pipelines are kept resident; the rest are made from their blobs at their first draw (SHADEX_KEEP_DRAWN_PIPELINES=0 to disable, SHADEX_KEEP_DRAWN_MOST for how many)"
+                cap,
+                headroom_mib = headroom.map(|bytes| bytes >> 20),
+                "pipelines: drawn history kept resident while commit headroom holds; the rest of that history is made from its blob at the first draw (SHADEX_KEEP_DRAWN_PIPELINES=0 disables it, SHADEX_KEEP_DRAWN_MOST fixes the count)"
             );
             drawn
         })
@@ -3512,6 +3566,23 @@ mod tests {
         assert!(p.made.get().is_some_and(Option::is_none), "it must settle as a refusal");
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         assert!(!claim(&p), "a refusal is not queued again");
+    }
+
+    #[test]
+    fn drawn_history_above_the_commit_floor_keeps_more_than_the_recent_window() {
+        let gib = 1u64 << 30;
+        let history = 7_666usize;
+        let most = DRAWN_KEPT_MOST;
+        assert_eq!(drawn_resident_cap(history, most, Some(0), Some(16 * gib)), 0);
+        assert_eq!(drawn_resident_cap(history, most, Some(3_000), Some(16 * gib)), 3_000);
+        assert_eq!(drawn_resident_cap(history, most, None, None), most);
+        assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1)), most);
+        assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib)), 100);
+        let wide = drawn_resident_cap(history, most, None, Some(16 * gib));
+        assert!(wide > most && wide <= history, "{wide}");
+        let each = drawn_pipeline_bytes();
+        let spare = 16 * gib - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+        assert!(u64::try_from(wide).unwrap() * each <= spare || wide == history);
     }
 
     #[test]
