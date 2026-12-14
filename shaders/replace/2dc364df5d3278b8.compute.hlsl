@@ -724,10 +724,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    // 10. Half-resolution RGB565 probe depth-offset output (even pixels only).
-    // probeColorBuf is R5G6B5 (R in [15:11], G in [10:5], B in [4:0]). The old
-    // 6-5-5 split put the depth offset into the low field, which is blue in
-    // RGB565, and lit water/geometry edges neon blue at night.
+    // 10. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
+    // Console ISA (CS_FinalGather_0_1_1_0, code +0x2880): v_and 63,
+    // v_bfe_u32 off 6 width 5, v_bfe_u32 off 11 width 5. Depth is fmac'd
+    // onto the /63 channel, then packed with lshl 6, lshl 11, v_or3.
+    // Not R5G6B5: the low field is 6 bits, and that is where dz goes.
     if (isEvenPix)
     {
         float2 pNdc = float2(
@@ -740,12 +741,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         Buffer<float4> probeColorBuf = ResourceDescriptorHeap[min(tab1_000.x, NULL_VIEW_SLOT)];
         uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
 
-        float r = saturate((float)((p16 >> 11u) & 31u) * 0.0322580636f);
-        float g = saturate((float)((p16 >> 5u) & 63u) * 0.0158730168f);
-        float b = saturate((float)(p16 & 31u) * 0.0322580636f);
-        r = saturate(mad(invRange, r, dz) / invRange);
+        float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
+        float c1 = saturate((float)((p16 >> 6u) & 31u) * 0.0322580636f);
+        float c2 = saturate((float)((p16 >> 11u) & 31u) * 0.0322580636f);
+        c0 = saturate(mad(invRange, c0, dz) / invRange);
 
-        uint packed16 = (uint)(31.0f * b) | ((uint)(63.0f * g) << 5u) | ((uint)(31.0f * r) << 11u);
+        uint packed16 = (uint)(63.0f * c0) | ((uint)(31.0f * c1) << 6u) | ((uint)(31.0f * c2) << 11u);
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
         outHalfTex[pix >> 1u] = asfloat(packed16).xxxx;
     }
