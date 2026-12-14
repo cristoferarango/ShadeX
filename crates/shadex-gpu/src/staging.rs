@@ -284,7 +284,13 @@ impl Want {
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
-            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || {
+                let (buffer, data) = host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes)?;
+                // Upload-heap mappings are walked in `upload_buffer`. This
+                // path is card memory, which that walk does not cover.
+                crate::host::touch_mapped_pages(data, bytes);
+                Some((buffer, data))
+            },
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
         if !self.own {

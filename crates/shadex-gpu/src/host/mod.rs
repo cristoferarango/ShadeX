@@ -4763,9 +4763,11 @@ impl<T> Spare<T> {
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// Mapped-page walks ([`touch_mapped_pages`]), since the start: calls, pages,
-/// bytes. The memory line reads them.
+/// bytes. The frame line and the diagnostics memory line read them.
 pub(crate) static MAPPED_TOUCH: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Scratch chunks taken from [`SPARE`] (walked when they were made).
+static SCRATCH_FROM_SPARE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Touches every page of a CPU-writable buffer so the first fill does not
 /// soft-fault mid-frame.
@@ -4773,11 +4775,15 @@ pub(crate) static MAPPED_TOUCH: [std::sync::atomic::AtomicU64; 3] =
 /// Play hitches charged hundreds of ms to `Step::Fill` ("filling them") with
 /// tens of thousands of faults and zero layer guards: new 4 MiB scratch
 /// chunks first-touched page by page inside submission prep (~1k soft faults
-/// per chunk). A chunk taken back from [`SPARE`] is walked too: the OS may
-/// have trimmed those pages while the chunk sat idle, and the next fill
-/// would fault them under the frame. The walk is a few milliseconds for
-/// 4 MiB and is paid when the chunk is taken, not under a present.
-fn touch_mapped_pages(data: *mut u8, size: u64) {
+/// per chunk). A chunk taken back from [`SPARE`] is not walked again: it
+/// was walked when it was made. The walk is a few milliseconds for 4 MiB
+/// and is paid when the mapping is created, not under a present.
+///
+/// [`Host::upload_buffer`] walks every new upload mapping (a list upload, a
+/// texture or piece arena, staging on the upload heap). Card scratch is
+/// walked from [`take_chunk`] and an oversized scratch. A card-mapped copy
+/// that is not scratch is left to the write that fills it.
+pub(crate) fn touch_mapped_pages(data: *mut u8, size: u64) {
     const PAGE: usize = 4096;
     let len = size as usize;
     if data.is_null() || len == 0 {
@@ -4823,6 +4829,38 @@ fn touch_mapped_pages_walks_a_buffer_without_changing_its_bytes() {
     assert!(MAPPED_TOUCH[2].load(Ordering::Relaxed) >= bytes + buf.len() as u64);
 }
 
+/// The frame line for [`MAPPED_TOUCH`] and empty streaming heaps given back.
+fn mapped_fill_report(calls: u64, pages: u64, bytes: u64, spare: u64, heaps: u64, heap_bytes: u64) -> String {
+    format!(
+        "upload mappings: {calls} buffers walked before their first fill since the start ({pages} pages, {mb} MB); \
+         scratch chunks taken from the spare {spare}; empty streaming heaps given back {heaps} ({heap_mb} MB)",
+        mb = bytes >> 20,
+        heap_mb = heap_bytes >> 20,
+    )
+}
+
+fn mapped_fill_line() -> String {
+    let [heaps, heap_bytes] = crate::texheap::empty_returned();
+    mapped_fill_report(
+        MAPPED_TOUCH[0].load(Ordering::Relaxed),
+        MAPPED_TOUCH[1].load(Ordering::Relaxed),
+        MAPPED_TOUCH[2].load(Ordering::Relaxed),
+        SCRATCH_FROM_SPARE.load(Ordering::Relaxed),
+        heaps,
+        heap_bytes,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_fill_report_names_the_walks_and_the_heaps_given_back() {
+    assert_eq!(
+        mapped_fill_report(3, 3072, 12 << 20, 9, 2, 64 << 20),
+        "upload mappings: 3 buffers walked before their first fill since the start (3072 pages, 12 MB); scratch chunks \
+         taken from the spare 9; empty streaming heaps given back 2 (64 MB)"
+    );
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     // The guard ends with this statement, before the walk: 4 MiB is a few
@@ -4832,12 +4870,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        // The OS may have trimmed these pages while the chunk sat spare.
-        touch_mapped_pages(chunk.data as *mut u8, size);
+        SCRATCH_FROM_SPARE.fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
-    touch_mapped_pages(data, size);
+    // Upload memory is walked in `upload_buffer`. Card scratch is not.
+    if card {
+        touch_mapped_pages(data, size);
+    }
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -13660,7 +13700,6 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
-        touch_mapped_pages(data, size);
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -13715,8 +13754,10 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
-            let (buffer, data, _) = scratch_buffer(host, len)?;
-            touch_mapped_pages(data, len);
+            let (buffer, data, card) = scratch_buffer(host, len)?;
+            if card {
+                touch_mapped_pages(data, len);
+            }
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -15546,8 +15587,10 @@ impl Host {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live upload buffer, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                let cpu = data.cast();
+                touch_mapped_pages(cpu, size.max(1));
                 note_buffer("upload", &buffer, size);
-                return Some((buffer, data.cast()));
+                return Some((buffer, cpu));
             }
         }
         crate::made::at("upload buffer", size);
@@ -15587,14 +15630,18 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("upload", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                let cpu = data.cast();
+                touch_mapped_pages(cpu, size.max(1));
+                Some((
+                    buffer.inspect(|b| {
+                        crate::hostmem::committed(pool, &heap, b);
+                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
+                        note_buffer("upload", b, size);
+                    })?,
+                    cpu,
+                ))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
@@ -16320,6 +16367,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            tracing::info!("{}", mapped_fill_line());
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 let line = card_memory_line(groups);
                 // Kept for the summary a crashed run ends with.
