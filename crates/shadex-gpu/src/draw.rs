@@ -27,7 +27,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum Root {
     #[default]
     None,
@@ -516,6 +516,12 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Bumped when a root argument changes. Part of [`Walk`].
+    bind_gen: u64,
+    /// The last bind that walked every stage and left those roots on the
+    /// host list. None after a cut, a foreign recording, or a walk that
+    /// stopped short.
+    kept: Option<Walk>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -526,6 +532,48 @@ pub(crate) struct State {
 /// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
 /// (0 for the index buffer).
 type InputKey = ((u64, u64), u64, u64, u32);
+
+/// What the last successful [`State::bind`] left on its host list. A later
+/// bind with the same record does not walk stages again: that list already
+/// has those root arguments, and the refreshes they asked are already queued.
+#[derive(Clone, Copy)]
+struct Walk {
+    list: u64,
+    refresh: u64,
+    textures: u64,
+    opened: u64,
+    part: u64,
+    pso: usize,
+    root: usize,
+    heaps: [usize; 2],
+    epoch: u64,
+    seq: u64,
+    moved: u64,
+    tables: u64,
+    quad: u32,
+    uploads: u64,
+    frame: u64,
+    compute: bool,
+}
+
+fn same_recording(saved: &Walk, now: &Walk) -> bool {
+    saved.list == now.list
+        && saved.refresh == now.refresh
+        && saved.textures == now.textures
+        && saved.opened == now.opened
+        && saved.part == now.part
+        && saved.pso == now.pso
+        && saved.root == now.root
+        && saved.heaps == now.heaps
+        && saved.epoch == now.epoch
+        && saved.seq == now.seq
+        && saved.moved == now.moved
+        && saved.tables == now.tables
+        && saved.quad == now.quad
+        && saved.uploads == now.uploads
+        && saved.frame == now.frame
+        && saved.compute == now.compute
+}
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -1694,6 +1742,20 @@ pub(crate) fn input_stats(frames: f64) -> (f64, f64) {
     (calls / frames, records / frames)
 }
 
+/// Binds that walked every stage, and binds that kept the previous walk,
+/// since the last frame line.
+static BIND_WALKED: AtomicU64 = AtomicU64::new(0);
+static BIND_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Per frame since the last ask: binds, and how many of them kept the
+/// previous stage walk.
+pub(crate) fn bind_stats(frames: f64) -> (f64, f64) {
+    let walked = BIND_WALKED.swap(0, Ordering::Relaxed) as f64;
+    let kept = BIND_KEPT.swap(0, Ordering::Relaxed) as f64;
+    let frames = frames.max(1.0);
+    ((walked + kept) / frames, kept / frames)
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -2441,7 +2503,8 @@ mod names_the_same_tests {
 
 #[cfg(test)]
 mod constant_span_tests {
-    use super::{State, constant_span};
+    use super::{State, Walk, constant_span, same_recording};
+    use crate::tablefill::Described;
 
     #[test]
     fn root_changes_and_list_reset_invalidate_cached_words() {
@@ -2480,6 +2543,76 @@ mod constant_span_tests {
         state.bind_root_if_changed(true, 1, || {});
         assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
         assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
+    }
+
+    #[test]
+    fn repeated_root_arguments_do_not_move_the_bind_epoch() {
+        let mut state = State::default();
+        state.set_constants(false, 0, &[1, 2, 3, 4], 0);
+        assert_eq!(state.bind_gen, 1);
+        state.set_constants(false, 0, &[1, 2, 3, 4], 0);
+        assert_eq!(state.bind_gen, 1);
+        state.set_constants(false, 0, &[1, 9, 3, 4], 0);
+        assert_eq!(state.bind_gen, 2);
+        state.set_view(false, 1, 0x1000, 64);
+        assert_eq!(state.bind_gen, 3);
+        state.set_view(false, 1, 0x1000, 64);
+        assert_eq!(state.bind_gen, 3);
+        state.set_table(false, 2, 0x2000);
+        let epoch = state.bind_gen;
+        assert!(epoch >= 4);
+        state.set_table(false, 2, 0x2000);
+        let described = state.table_slots[0].get(2).map(|s| (s.table, s.described));
+        if described.is_some_and(|(table, described)| table == 0x2000 && described != Described::None) {
+            assert_eq!(state.bind_gen, epoch);
+        }
+        state.recording_lost();
+        assert!(state.kept.is_none());
+    }
+
+    #[test]
+    fn a_repeated_recording_matches_only_when_every_input_is_the_same() {
+        let base = Walk {
+            list: 1,
+            refresh: 2,
+            textures: 3,
+            opened: 4,
+            part: 5,
+            pso: 6,
+            root: 7,
+            heaps: [8, 9],
+            epoch: 10,
+            seq: 11,
+            moved: 12,
+            tables: 13,
+            quad: 14,
+            uploads: 15,
+            frame: 16,
+            compute: false,
+        };
+        assert!(same_recording(&base, &base));
+        let mut differ = [
+            base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base,
+        ];
+        differ[0].list = 0;
+        differ[1].refresh = 0;
+        differ[2].textures = 0;
+        differ[3].opened = 0;
+        differ[4].part = 0;
+        differ[5].pso = 0;
+        differ[6].root = 0;
+        differ[7].heaps[0] = 0;
+        differ[8].epoch = 0;
+        differ[9].seq = 0;
+        differ[10].moved = 0;
+        differ[11].tables = 0;
+        differ[12].quad = 0;
+        differ[13].uploads = 0;
+        differ[14].frame = 0;
+        differ[15].compute = true;
+        for other in differ {
+            assert!(!same_recording(&base, &other));
+        }
     }
 
     #[test]
@@ -2561,12 +2694,17 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     }
 }
 
-fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
+/// Puts `root` at `slot`. False when that slot already held it.
+fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
     let slot = slot as usize;
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
+    if roots[slot] == root {
+        return false;
+    }
     roots[slot] = root;
+    true
 }
 
 impl State {
@@ -2665,6 +2803,8 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            bind_gen,
+            kept,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2736,6 +2876,8 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        *bind_gen = 0;
+        *kept = None;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2962,33 +3104,90 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
-            // (Whether the list of the fill before stands: a build from it.)
+        // A fill just taken is new bytes even when the address is the one
+        // already bound. The same address with no fill is the same table.
+        let filled = if let Some(layout) = crate::tablefill::noted(handle) {
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            true
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            true
+        } else {
+            false
+        };
+        if set(self.roots(compute), slot, Root::Table(handle)) || filled {
+            self.note_roots();
         }
-        set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        set(self.roots(compute), slot, Root::View(address, size));
+        if set(self.roots(compute), slot, Root::View(address, size)) {
+            self.note_roots();
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = self.roots(compute);
-        let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
-        }
-        if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
+        let changed = {
+            let roots = self.roots(compute);
+            let s = slot as usize;
+            let mut changed = false;
+            if !matches!(roots.get(s), Some(Root::Constants(_))) {
+                changed |= set(roots, slot, Root::Constants(Vec::new()));
             }
-            c[offset as usize..end].copy_from_slice(values);
+            if let Root::Constants(c) = &mut roots[s] {
+                let end = offset as usize + values.len();
+                let same = c.len() >= end && &c[offset as usize..end] == values;
+                if !same {
+                    if c.len() < end {
+                        c.resize(end, 0);
+                    }
+                    c[offset as usize..end].copy_from_slice(values);
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.note_roots();
         }
+    }
+
+    /// A root argument changed: the next bind walks stages again.
+    fn note_roots(&mut self) {
+        self.bind_gen = self.bind_gen.wrapping_add(1);
+    }
+
+    /// The host list no longer has the roots the last stage walk recorded.
+    fn recording_lost(&mut self) {
+        self.kept = None;
+    }
+
+    fn recording_now(&self, list: &HostList, compute: bool) -> Walk {
+        Walk {
+            list: list.id(),
+            refresh: list.refresh_key().1,
+            textures: list.texture_writes(),
+            opened: crate::bufobj::opened(),
+            part: self.part,
+            pso: self.host_pipeline,
+            root: self.host_roots[usize::from(compute)],
+            heaps: self.host_heaps,
+            epoch: self.bind_gen,
+            seq: crate::descriptor::stage::seq(),
+            moved: crate::descriptor::stage::moved(),
+            tables: crate::tablefill::table_writes(),
+            quad: self.quad_bits,
+            uploads: self.upload_blocks.len() as u64,
+            frame: crate::frame::current(),
+            compute,
+        }
+    }
+
+    /// The host list already has this bind's root arguments. Heaps, the root
+    /// signature and the pipeline are set by the caller before this is asked.
+    fn recording_stands(&self, list: &HostList, compute: bool) -> bool {
+        self.kept.as_ref().is_some_and(|saved| same_recording(saved, &self.recording_now(list, compute)))
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -3195,6 +3394,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.recording_lost();
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -3228,6 +3428,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        // The list no longer has the roots the last walk recorded.
+        self.recording_lost();
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -3679,6 +3881,20 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        // Same pipeline, heaps, root signature and root arguments, on the
+        // same host list, with nothing that those arguments were built from
+        // moved: the list already has them, and the refreshes they asked
+        // are already queued. A cut, a foreign recording and a root change
+        // drop `kept` or move `bind_gen`.
+        // A ray-query pipeline looks up its structure on every bind: that
+        // address can move without a root argument changing, and the list
+        // has to keep the structure it binds.
+        if self.recording_stands(list, compute) && !p.stages.iter().any(|s| s.plan.structures) {
+            BIND_KEPT.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        BIND_WALKED.fetch_add(1, Ordering::Relaxed);
+        self.kept = None;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3931,6 +4147,7 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        self.kept = Some(self.recording_now(list, compute));
         true
     }
 
@@ -4610,6 +4827,7 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
+                self.recording_lost();
             }
             // SAFETY: an open list with everything set.
             _ => crate::list::driver(|| unsafe { list.list.Dispatch(x, y, z) }),
@@ -7401,6 +7619,7 @@ impl State {
             if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.recording_lost();
             }
             (bounded, at, exec_kind, exec_stride)
         };
@@ -7469,6 +7688,7 @@ impl State {
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
+                self.recording_lost();
             } else {
                 list.list.ExecuteIndirect(
                     &signature,

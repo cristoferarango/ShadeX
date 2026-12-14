@@ -235,14 +235,29 @@ impl Persistent {
         }
         // Tables are disjoint: from the last that begins at or before `dst`.
         let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        let mut hit = false;
         for t in self.tables[from..].iter().take_while(|t| t.start < end) {
             if t.end > dst {
                 // Release pairs with `Acquire` in `writes` so table readers
                 // observe descriptor writes committed before the bump.
                 self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+                hit = true;
             }
         }
+        if hit {
+            TABLE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+/// Writes into any persistent table since the start. A bind that kept its
+/// stage walk reads this: a write into a table the title did not rebind
+/// still has to build that table's list again.
+static TABLE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// [`TABLE_WRITES`].
+pub(crate) fn table_writes() -> u64 {
+    TABLE_WRITES.load(Ordering::Relaxed)
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
