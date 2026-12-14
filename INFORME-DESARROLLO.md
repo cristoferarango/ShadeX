@@ -1,6 +1,6 @@
 # ShadeX — Informe de desarrollo
 
-Actualizado: 2026-12-14 (`ad54e4a` / `8441ee0` / `b966d4f`)
+Actualizado: 2026-12-14 (`49ef925` / `8441ee0` / `ad54e4a`)
 
 ## Fase actual (plan maestro)
 
@@ -23,6 +23,7 @@ Actualizado: 2026-12-14 (`ad54e4a` / `8441ee0` / `b966d4f`)
 
 ## Commits recientes
 
+- `49ef925` — suelta heaps de streaming vacíos si VRAM > objetivo (tight).
 - `ad54e4a` — re-touch scratch al sacar del spare + contadores.
 - `b966d4f` — reserva VRAM 256 MB si uso > objetivo.
 - `8441ee0` — alias pool: no solape parcial shoreline RGBA32F/R11G11B10 + límite bytes comunes.
