@@ -863,7 +863,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    // 13. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
+    // 13. Half-resolution RGB565 probe depth-offset output (even pixels only).
+    // Same packing as 2dc364df5d3278b8: R5G6B5. Depth goes into red, not the
+    // blue low field that the old 6-5-5 split used.
     if (isEvenPix)
     {
         float2 pNdc = float2(
@@ -876,12 +878,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         Buffer<float4> probeColorBuf = ResourceDescriptorHeap[min(tab1_000.x, NULL_VIEW_SLOT)];
         uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
 
-        float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
-        float c1 = saturate((float)((p16 >> 6u) & 31u) * 0.0322580636f);
-        float c2 = saturate((float)((p16 >> 11u) & 31u) * 0.0322580636f);
-        c0 = saturate(mad(invRange, c0, dz) / invRange);
+        float r = saturate((float)((p16 >> 11u) & 31u) * 0.0322580636f);
+        float g = saturate((float)((p16 >> 5u) & 63u) * 0.0158730168f);
+        float b = saturate((float)(p16 & 31u) * 0.0322580636f);
+        r = saturate(mad(invRange, r, dz) / invRange);
 
-        uint packed16 = (uint)(63.0f * c0) | ((uint)(31.0f * c1) << 6u) | ((uint)(31.0f * c2) << 11u);
+        uint packed16 = (uint)(31.0f * b) | ((uint)(63.0f * g) << 5u) | ((uint)(31.0f * r) << 11u);
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
         outHalfTex[pix >> 1u] = asfloat(packed16).xxxx;
     }

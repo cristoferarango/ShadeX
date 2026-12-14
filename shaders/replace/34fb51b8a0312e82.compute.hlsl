@@ -562,16 +562,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         outSpecU[pix] = float4(transFinal, 0.0f);
     }
 
-    // 9. Half-resolution 6-5-5 temporal accumulation (even pixels only).
+    // 9. Half-resolution RGB565 temporal accumulation (even pixels only).
+    // Must match 2dc364df5d3278b8 / 940c2635dc1312f4 writers: R5G6B5.
     if (((pix.x | pix.y) & 1u) == 0u)
     {
         uint2 halfPix = pix >> 1u;
         Texture2D<float4> curHalfTex = ResourceDescriptorHeap[min(tab1_384.x, NULL_VIEW_SLOT)];
         uint cur16 = asuint(curHalfTex.Load(int3(halfPix, 0)).x);
         float3 c = float3(
-            saturate((float)(cur16 & 63u) * 0.0158730168f),
-            saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
-            saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
+            saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f),
+            saturate((float)((cur16 >> 5u) & 63u) * 0.0158730168f),
+            saturate((float)(cur16 & 31u) * 0.0322580636f));
 
         if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
         {
@@ -579,16 +580,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
             Texture2D<float4> prevHalfTex = ResourceDescriptorHeap[min(tab1_256.z, NULL_VIEW_SLOT)];
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(
-                saturate((float)(prev16 & 63u) * 0.0158730168f),
-                saturate((float)((prev16 >> 6u) & 31u) * 0.0322580636f),
-                saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f));
+                saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f),
+                saturate((float)((prev16 >> 5u) & 63u) * 0.0158730168f),
+                saturate((float)(prev16 & 31u) * 0.0322580636f));
             c = lerp(c, p, blendFactor);
         }
 
-        uint p0 = (uint)(63.0f * saturate(c.x));
-        uint p1 = (uint)(31.0f * saturate(c.y));
-        uint p2 = (uint)(31.0f * saturate(c.z));
-        uint packed16 = p0 | (p1 << 6u) | (p2 << 11u);
+        uint packed16 = (uint)(31.0f * saturate(c.z))
+            | ((uint)(63.0f * saturate(c.y)) << 5u)
+            | ((uint)(31.0f * saturate(c.x)) << 11u);
 
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_768.z, NULL_VIEW_SLOT)];
         outHalfTex[halfPix] = asfloat(packed16).xxxx;
