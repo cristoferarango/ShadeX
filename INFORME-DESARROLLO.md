@@ -8,8 +8,8 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 | --- | --- |
 | 1 Pipelines | Validada provisionalmente (5498 residentes, 0 esperas PSO, 0 drops). **No tocar gestor.** Desalojo seguro pendiente. |
 | 2 Memoria / freezes | Touch scratch (`1f1c95d`) instalado; **no** se declara solución total. ETL sin símbolos útiles aún; PDB junto al exe. Criterios de verificación del touch pendientes de partida. |
-| 3 GPU / shaders | Gap **9.2 ms** es tiempo de GPU (mediana 42.5 ms vs cap 33.3). Sin `CARD_TIMES` en candidato. play-B: lighting ~9.4, post ~5.3, gbuffer ~4.4. Script `series-x-pc-cardtimes.cmd` listo. |
-| 4 CPU | Prepare/translation ocultos tras GPU llena; no es el gap de 9.2 ms mientras la cola esté al 100%. |
+| 3 GPU / shaders | Gap **9.2 ms** es tiempo de GPU (mediana 42.5 ms vs cap 33.3). Sin `CARD_TIMES` en candidato. play-B: lighting ~9.4, post ~5.3, gbuffer ~4.4. Script `series-x-pc-cardtimes.cmd` listo. **sendprep** instalado (default `report`). |
+| 4 CPU | Prepare/translation ocultos tras GPU llena; no es el gap de 9.2 ms mientras la cola esté al 100%. `sendprep` mide ADVANCE_US en report; `=1` solapa prep/GPU. |
 | 5 RAM/VRAM | VRAM ~10345/10805 MB en partida; desglose adaptativo pendiente. |
 | 6 Fidelidad | **`95f4874` era WRONG** vs ISA. Restaurado packing **6-5-5** (`ba87c1b`). Respaldo DXIL: `bin\shader-replace-original-pre-rgb565\` (WRONG-rgb565 + ISA-6-5-5 + HLSL pre). Azules de agua: causa abierta (no el packing R5G6B5). |
 | 7 Vodka / larp-amd | Portado: compactabilidad RT (`8213f58`). Candidatos: sendprep (split submit), GPU detile. No importar GI vodka (sigue 6-5-5 depth-low = consola). |
@@ -23,6 +23,7 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 
 ## Commits recientes
 
+- (nuevo) — `sendprep` + `execute_late_group` (default report; `SHADEX_SEND_AS_PREPARED=1` live).
 - `8213f58` — compactabilidad RT tras update in-place (NVIDIA strip + preserve).
 - `ba87c1b` — restaura packing 6-5-5 probes al ISA.
 - `1f1c95d` — touch de páginas en scratch nuevo.
@@ -46,8 +47,8 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 
 ## Siguiente paso concreto
 
-1. Captura `SHADEX_CARD_TIMES=1` en candidato (script cardtimes) vs play-B → nombrar pase que creció.
-2. Portar `sendprep`: requiere `execute_late_group` + `submit(..., unique, submitted)` como vodka; `host/` ya es módulo. Default con kill-switch.
-3. Simbolizar ETL con el **PDB del mismo exe** que grabó el ETL (partida `557f80f` / `E0FD01E5`); el PDB actual (`A29A191C`) no sirve para esos stacks.
-4. Verificar touch `1f1c95d` con contadores de faults / ALIVE scratch (no asumir).
-5. Azules nocturnos: tras ISA restore, buscar vista B5G6R5 / bloom / otro shader (no reabrir packing).
+1. Captura `SHADEX_CARD_TIMES=1` en candidato vs play-B → pase que creció.
+2. Con `sendprep` en report: leer ADVANCE_US en play.log; si aporta, `SHADEX_SEND_AS_PREPARED=1`.
+3. Simbolizar ETL solo con PDB del mismo exe que lo grabó.
+4. Verificar touch `1f1c95d` (faults/RAM/arranque; no asumir).
+5. Azules nocturnos post-ISA (otra causa).
