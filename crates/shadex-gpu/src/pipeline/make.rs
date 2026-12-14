@@ -285,13 +285,20 @@ impl Pending {
         if older {
             refresh_drawn_commit_guard();
         }
-        let extended_ok = !older || EXTENDED_HOLD.load(Ordering::Relaxed);
+        let extended = EXTENDED_HOLD.load(Ordering::Relaxed);
         let within_budget = resident_graphics_room();
-        let keep_finished = always_keep
-            || (made.is_some()
-                && extended_ok
-                && within_budget
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+        let extended_ok = !older || extended;
+        let retained = extended_ok
+            && within_budget
+            && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard);
+        let keep_finished = keep_finished_graphics(
+            always_keep,
+            made.is_some(),
+            older,
+            extended,
+            within_budget,
+            retained,
+        );
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -581,6 +588,44 @@ pub(crate) fn drawn_resident_cap(
     history.min(window.max(fit))
 }
 
+/// The startup split of a drawn history: the recent window, the older keys
+/// the cap still holds, and whether those older keys stay after they are
+/// created. One reading of headroom and free RAM decides both, so the count
+/// and the extended flag cannot disagree.
+fn startup_hold(
+    history: usize,
+    most: usize,
+    fixed: Option<usize>,
+    headroom: Option<u64>,
+    physical: Option<u64>,
+) -> (usize, usize, usize, bool) {
+    let cap = drawn_resident_cap(history, most, fixed, headroom, physical);
+    let recent = if fixed.is_some() { cap } else { most.min(history) };
+    let older = cap.saturating_sub(recent);
+    let extended = headroom.is_some_and(|bytes| extended_hold_for(bytes, physical));
+    (cap, recent, older, extended)
+}
+
+/// Whether the object just created stays. An older drawn key stays only
+/// while `extended` is set. Anything a draw already asked for is kept by
+/// [`Pending::release_if_unasked`], which this does not decide.
+fn keep_finished_graphics(
+    always_keep: bool,
+    made: bool,
+    older: bool,
+    extended: bool,
+    within_budget: bool,
+    retained: bool,
+) -> bool {
+    always_keep || (made && (!older || extended) && within_budget && retained)
+}
+
+/// Unasked graphics keeps stop once the planned drawn set, the in-play cap
+/// and the world-load cap are all held.
+fn room_for_another(kept: u64, planned: u64) -> bool {
+    kept < planned.saturating_add(PLAY_CREATE_MAX).saturating_add(WORLD_LOAD_MAX)
+}
+
 /// `SHADEX_KEEP_DRAWN_MOST` when the variable is a number. Unset leaves the
 /// cap to [`drawn_resident_cap`].
 fn drawn_most_fixed() -> Option<usize> {
@@ -706,15 +751,6 @@ fn apply_drawn_commit_guard_with(commit: &SystemCommit, physical: Option<u64>) {
     }
 }
 
-/// Pipelines whose first use in a measured session waited hundreds of
-/// milliseconds. They stay with the recent window even when they are not
-/// among the last draws, and only if the history actually contains them.
-const HITCH_DRAWN: &[&str] = &[
-    "7e90f399ec57d186f9afb71a15108587",
-    "cf5c2e5c190b74f4bcf9ad66d7d9f62f",
-    "d4e9d60ebbb3e8a9f904a588043e09e8",
-];
-
 struct DrawnPlan {
     recent: std::collections::HashSet<String>,
     older: std::collections::HashSet<String>,
@@ -729,15 +765,17 @@ fn drawn_plan() -> &'static DrawnPlan {
         let physical = crate::host::available_physical_ram();
         let fixed = drawn_most_fixed();
         let (_, _, _, history) = super::created::drawn_layers(0, 0, &[]);
-        let cap = drawn_resident_cap(history, drawn_kept_most(), fixed, headroom, physical);
-        let recent_n = if fixed.is_some() {
-            cap
+        let (cap, recent_n, older_n, _) =
+            startup_hold(history, drawn_kept_most(), fixed, headroom, physical);
+        let learned = if fixed.is_some() {
+            Vec::new()
         } else {
-            drawn_kept_most().min(history)
+            let (seed, _, _, _) = super::created::drawn_layers(recent_n, 0, &[]);
+            super::created::learned_priority_pins(&seed)
         };
-        let older_n = cap.saturating_sub(recent_n);
-        let pins: &[&str] = if fixed.is_some() { &[] } else { HITCH_DRAWN };
-        let (recent, older, pinned, history) = super::created::drawn_layers(recent_n, older_n, pins);
+        let pin_refs: Vec<&str> = learned.iter().map(|s| s.as_str()).collect();
+        let (recent, older, pinned, history) =
+            super::created::drawn_layers(recent_n, older_n, &pin_refs);
         let kept = recent.len() + older.len() + pinned.len();
         tracing::info!(
             kept,
@@ -833,10 +871,8 @@ fn keep_drawn_pipeline(key: &str) -> bool {
 /// keeps its object ([`Pending::release_if_unasked`]).
 fn resident_graphics_room() -> bool {
     let plan = drawn_plan();
-    let budget = (plan.recent.len() + plan.older.len() + plan.pinned.len()) as u64
-        + PLAY_CREATE_MAX
-        + WORLD_LOAD_MAX;
-    KEPT_FOR_DRAWS.load(Ordering::Relaxed) < budget
+    let planned = (plan.recent.len() + plan.older.len() + plan.pinned.len()) as u64;
+    room_for_another(KEPT_FOR_DRAWS.load(Ordering::Relaxed), planned)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1589,6 +1625,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
+        // The next start ranks outside-window keys by these waits; no fixed
+        // hitch hash list is kept in the binary.
+        super::created::note_drawn_wait(&p.key(), waited.as_millis() as u64);
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -3661,24 +3700,88 @@ mod tests {
         assert_eq!(drawn_resident_cap(history, most, None, None, ram), most);
         assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1), ram), most);
         assert_eq!(drawn_resident_cap(history, most, None, Some(16 * gib), Some(gib)), most);
-        assert!(extended_hold_for(16 * gib, Some(32 * gib)));
-        assert!(!extended_hold_for(6 * gib - 1, Some(32 * gib)));
-        assert!(!extended_hold_for(16 * gib, Some(gib)));
-        assert!(extended_hold_for(16 * gib, None));
-        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
-        EXTENDED_HOLD.store(false, Ordering::Relaxed);
-        apply_drawn_commit_guard_with(
-            &SystemCommit { used: gib, limit: 64 * gib, ceiling: 64 * gib },
-            Some(32 * gib),
-        );
-        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        assert!(EXTENDED_HOLD.load(Ordering::Relaxed), "a clear pause must still record the extended hold");
         assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib), ram), 100);
         let wide = drawn_resident_cap(history, most, None, Some(16 * gib), ram);
         assert!(wide > most && wide <= history, "{wide}");
         let each = drawn_pipeline_bytes();
         let spare = 16 * gib - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
         assert!(u64::try_from(wide).unwrap() * each <= spare || wide == history);
+    }
+
+    /// The decision a start uses, with the numbers of this machine's drawn
+    /// history. No catalog and no driver: a 40-minute session is not the test.
+    #[test]
+    fn drawn_residency_is_decided_before_any_object_exists() {
+        let gib = 1u64 << 30;
+        let history = 5_489usize;
+        let most = DRAWN_KEPT_MOST;
+        let plenty = Some(32 * gib);
+        let commit = |headroom: u64| SystemCommit {
+            used: 8 * gib,
+            limit: 8 * gib + headroom,
+            ceiling: 8 * gib + headroom,
+        };
+
+        let (cap, recent, older, extended) = startup_hold(history, most, None, Some(16 * gib), plenty);
+        assert_eq!(cap, history, "enough memory keeps the whole drawn history");
+        assert_eq!(recent, most);
+        assert_eq!(older, history - most);
+        assert!(extended);
+        let planned = (recent + older) as u64;
+        assert!(keep_finished_graphics(false, true, true, extended, true, true));
+        assert!(!keep_finished_graphics(false, true, true, false, true, true), "an older key is released when the extended hold is clear");
+
+        let (low_cap, _, low_older, low_ext) = startup_hold(history, most, None, Some(3 * gib), plenty);
+        assert_eq!(low_cap, most);
+        assert_eq!(low_older, 0);
+        assert!(!low_ext);
+        assert!(drawn_commit_paused(false, 3 * gib));
+
+        let (tight_cap, _, _, tight_ext) = startup_hold(history, most, None, Some(5 * gib), plenty);
+        assert_eq!(tight_cap, most, "between 4 and 6 GiB the older keys are not added");
+        assert!(!tight_ext);
+        assert!(!drawn_commit_paused(false, 5 * gib), "5 GiB does not pause a run that was not paused");
+        assert!(drawn_commit_paused(true, 5 * gib), "a pause stays until 6 GiB");
+        assert!(!drawn_commit_paused(true, 6 * gib));
+
+        let (ram_cap, _, _, ram_ext) = startup_hold(history, most, None, Some(16 * gib), Some(gib));
+        assert_eq!(ram_cap, most);
+        assert!(!ram_ext, "under 2 GiB free RAM the older keys stay on disk");
+
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        EXTENDED_HOLD.store(false, Ordering::Relaxed);
+        apply_drawn_commit_guard_with(&commit(16 * gib), plenty);
+        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(EXTENDED_HOLD.load(Ordering::Relaxed), "the first sample with room sets the hold without a pause change");
+
+        apply_drawn_commit_guard_with(&commit(3 * gib), plenty);
+        assert!(DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(5 * gib), plenty);
+        assert!(DRAWN_COMMIT_LOW.load(Ordering::Relaxed), "5 GiB does not resume a pause");
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(6 * gib), plenty);
+        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(16 * gib), Some(gib));
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed), "free RAM under 2 GiB clears the hold while commit is fine");
+
+        let kept_plan = history as u64;
+        assert!(room_for_another(0, kept_plan));
+        assert!(room_for_another(kept_plan + PLAY_CREATE_MAX + WORLD_LOAD_MAX - 1, kept_plan));
+        assert!(!room_for_another(kept_plan + PLAY_CREATE_MAX + WORLD_LOAD_MAX, kept_plan), "unasked keeps stop at the plan plus the two caps");
+        assert_eq!(planned, kept_plan);
+
+        let pipeline = Pending::new(Vec::new(), None);
+        pipeline.asked.store(u64::MAX, Ordering::Relaxed);
+        assert!(pipeline.release_if_unasked(false), "an unasked pipeline whose keep failed is released");
+        pipeline.asked.store(4, Ordering::Relaxed);
+        assert!(!pipeline.release_if_unasked(false), "a draw that asked keeps the object");
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        EXTENDED_HOLD.store(false, Ordering::Relaxed);
     }
 
     #[test]
