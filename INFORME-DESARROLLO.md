@@ -1,67 +1,53 @@
 # ShadeX — Informe de desarrollo
 
-Actualizado: 2026-12-14 (scratch touch + RGB565)
+Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 
-## Fase actual
+## Fase actual (plan maestro)
 
-**Fase 7 (fidelidad)**: RGB565 de probes GI instalado (`95f4874` + DXIL 13:27). Las capturas con azul neón en el borde del agua son de la partida `557f80f` (play.log 13:18, **antes** del DXIL). **Fase 1** validada (`extended=true`, 0 esperas de pipeline). **Fase 2**: soft faults de fills de scratch — corrección en `take_chunk` / scratch grande / `upload`.
+| Fase | Estado |
+| --- | --- |
+| 1 Pipelines | Validada provisionalmente (5498 residentes, 0 esperas PSO, 0 drops). **No tocar gestor.** Desalojo seguro pendiente. |
+| 2 Memoria / freezes | Touch scratch (`1f1c95d`) instalado; **no** se declara solución total. ETL sin símbolos útiles aún; PDB junto al exe. Criterios de verificación del touch pendientes de partida. |
+| 3 GPU / shaders | Gap **9.2 ms** es tiempo de GPU (mediana 42.5 ms vs cap 33.3). Sin `CARD_TIMES` en candidato. play-B: lighting ~9.4, post ~5.3, gbuffer ~4.4. Script `series-x-pc-cardtimes.cmd` listo. |
+| 4 CPU | Prepare/translation ocultos tras GPU llena; no es el gap de 9.2 ms mientras la cola esté al 100%. |
+| 5 RAM/VRAM | VRAM ~10345/10805 MB en partida; desglose adaptativo pendiente. |
+| 6 Fidelidad | **`95f4874` era WRONG** vs ISA. Restaurado packing **6-5-5** (`ba87c1b`). Respaldo DXIL: `bin\shader-replace-original-pre-rgb565\` (WRONG-rgb565 + ISA-6-5-5 + HLSL pre). Azules de agua: causa abierta (no el packing R5G6B5). |
+| 7 Vodka / larp-amd | Portado: compactabilidad RT (`8213f58`). Candidatos: sendprep (split submit), GPU detile. No importar GI vodka (sigue 6-5-5 depth-low = consola). |
+| 8 Ultra Realism | Solo investigación; sin integración. |
 
 ## Restricciones vigentes
 
-- Respaldo funcional `D1E7F328` intacto (`shadex.exe` / `shadex.B-funcional-d1e7f328.exe`).
-- `b1` no reincorporado.
-- Sin recortes de calidad ni dibujos descartados a propósito.
-- Sin tocar paginador / DirectStorage / presupuestos sin función nombrada en una traza.
+- `D1E7F328` + carpeta `shader-replace-original-pre-rgb565` como respaldo gráfico.
+- Sin b1, sin drop de dibujos, sin recortes de calidad.
+- Sin pager/DS/presupuesto sin función nombrada.
 
-## Problemas resueltos (demostrados)
+## Commits recientes
 
-| Problema | Causa | Corrección | Evidencia |
-| --- | --- | --- | --- |
-| Imagen destruida en `8a8f9f3` | `V::Const(0)` no es el offset cero | `at_element` en `lower.rs` (`40d3d49`) | 0 rechazos typed en partida `40d3d49` |
-| Más lag que el funcional en `40d3d49` | `EXTENDED_HOLD` nunca se escribía si la pausa no cambiaba | Escribir el flag en cada muestra (`ed1c247`) | Test `drawn_residency_is_decided_before_any_object_exists` |
-| ETL ausente pese a hitches ≥250 ms | `xperf -on -buffering` + `-stop -d` buscaba `\kernel.etl` → `0x80070003` | Archivo circular `C:\Windows\Temp\shadex-kernel.etl` | ETL legibles |
-| Azul neón en borde/reflejos de agua de noche | Packing 6-5-5: desfase de profundidad en bits bajos = azul en RGB565 | Writers/readers R5G6B5; profundidad en rojo (`95f4874`) | Capturas + HLSL; DXIL en `bin\shader-replace` 13:27 |
-| Soft faults en "filling them" | Chunks scratch nuevos (4 MiB) first-touch página a página en el fill del frame (~1k faults/chunk; hitches con 12k–38k faults y 0 guards) | `touch_mapped_pages` al crear scratch/upload | play.log filling + faults; test `touch_mapped_pages_walks…` |
-
-## Problemas pendientes
-
-| Problema | Estado |
-| --- | --- |
-| Congelamientos residuales tras soft-fault de scratch | Validar con partida; ETL si siguen |
-| Crecimiento de asked-keeps en partidas largas | Desalojo seguro aún no implementado |
-| 30 FPS sostenidos (mediana ~23,5) | Abierto; pipelines ya no son la causa principal |
-| Oscuridad / resto de GI | Fase 7, resto |
-| Escenas 8 000+ draws ~21 fps | Fase 3–4 |
-
-## Causas demostradas (detalle)
-
-1. **EXTENDED_HOLD**: flag no se escribía si `paused == was`.
-2. **ETL**: merge buffering fallaba sobre `\kernel.etl`.
-3. **RGB565**: profundidad en campo bajo → azul; corregido a R5G6B5.
-4. **Fills**: `STEP_US[1]` = CPU `copy_mapped` a scratch; card fills solo si vuelos escriben la fuente; chunks nuevos sin tocar = soft-fault storm en el present.
-
-## Cambios de código
-
-- `host.rs` — `touch_mapped_pages` en `take_chunk`, scratch >4 MiB, `HostList::upload`.
-- `shaders/replace/{2dc364…,940c263…,34fb51…}.compute.hlsl` — RGB565.
-- Pipelines: residencia + pins aprendidos (`557f80f` / `ed1c247`).
-- ETL: `captura-circular.ps1`, `analizar-etl.ps1`.
-
-## Commits relevantes
-
-- `95f4874` — RGB565 probes GI.
-- `557f80f` — prioridad pipelines.
-- `ed1c247` — EXTENDED_HOLD.
+- `8213f58` — compactabilidad RT tras update in-place (NVIDIA strip + preserve).
+- `ba87c1b` — restaura packing 6-5-5 probes al ISA.
+- `1f1c95d` — touch de páginas en scratch nuevo.
+- `95f4874` — **revertido en semántica** por `ba87c1b` (no coincidía con productor ISA).
 
 ## Binarios
 
 | Archivo | Notas |
 | --- | --- |
-| `shadex.exe` | `D1E7F328…` (respaldo; no tocar) |
-| `shadex.candidato-sin-b1.exe` | Tras build: RGB565 + touch scratch |
+| `shadex.exe` / `shadex.B-funcional-d1e7f328.exe` | Respaldo D1E7F328 |
+| `shadex.candidato-sin-b1.exe` | `A29A191C…` + PDB; ISA DXIL + RT compact + scratch touch |
+| `series-x-pc.cmd` | Juego normal (sin CARD_TIMES) |
+| `series-x-pc-cardtimes.cmd` | Solo profiling de pases (no para FPS) |
+
+## Evidencia FPS (play.log 557f80f)
+
+- Mediana ~23.5 fps / 42.5 ms; exceso 9.2 ms sobre 33.3 ms cap.
+- GPU wait mediana ~18.4 ms en frames 100% busy; idle detrás del submit 0.0 ms.
+- Funcional play-B heavy: ~38.8 ms (sigue ~5.5 ms sobre cap).
+- play-B fases: lighting 9.39, post 5.30, g-buffer opaque 4.40, shadows ~3+2+1, water 2.88.
 
 ## Siguiente paso concreto
 
-1. Instalar candidato con touch de scratch (sin tocar D1E7F328).
-2. Si quedan freezes ≥250 ms, ETL → stack de Fill/scratch (ya nombrado).
-3. Desalojo seguro asked-keeps (Fase 1 restante).
+1. Captura `SHADEX_CARD_TIMES=1` en candidato (script cardtimes) vs play-B → nombrar pase que creció.
+2. Portar `sendprep` (split de submit grueso) con pruebas; medir ADVANCE_US.
+3. Simbolizar ETL (PDB ya en bin); si sigue `***unknown***`, mapear RVA con `dumpbin /HEADERS` + PDB DIA.
+4. Verificar touch `1f1c95d` con contadores de faults / ALIVE scratch (no asumir).
+5. Azules nocturnos: tras ISA restore, buscar vista B5G6R5 / bloom / otro shader (no reabrir RGB565).
