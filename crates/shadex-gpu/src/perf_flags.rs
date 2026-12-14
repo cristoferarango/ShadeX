@@ -73,6 +73,18 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Whether adjacent texture transitions of one `Barrier` call are joined
+/// into one rectangle (Whiskey/Vodka v0.7.2 `LARP_TRANSITION_RUNS`).
+#[inline]
+pub(crate) fn opt_transition_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "SHADEX_TRANSITION_RUNS",
+        "join adjacent texture transitions in one barrier call",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

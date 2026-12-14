@@ -308,6 +308,10 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// The pixel stage begins by killing lanes by a quad mask
+    /// (`super::translate_quad_masked`): its side effects and gradient reads
+    /// must not be tested before the program runs.
+    pub quad_mask: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -415,6 +419,7 @@ impl Shader {
                 res_ret_i32,
             },
             pixel,
+            quad_mask: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -892,6 +897,9 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1332,6 +1340,34 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+
+    /// A pixel shader whose depth writes and side effects are all ordered by
+    /// the program's own output can let the host test depth first: no
+    /// discard, UAV write, rasterizer ordered view, quad mask or depth /
+    /// coverage / stencil export.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+}
+
+/// `SHADEX_EARLY_DEPTH_RECOVER` (on unless `0` / `off`, Vodka v0.7.2):
+/// recover host early depth testing for eligible pixel shaders whose console
+/// `DB_SHADER_CONTROL` did not promise it.
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SHADEX_EARLY_DEPTH_RECOVER")
+            .ok()
+            .is_none_or(|v| {
+                let v = v.trim();
+                v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
+            })
+    })
 }
 
 #[cfg(test)]
