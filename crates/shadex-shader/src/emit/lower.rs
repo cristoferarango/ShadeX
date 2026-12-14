@@ -17626,6 +17626,15 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg: areg, .. } = *addr else {
             return Err("a buffer address");
         };
+        // A typed access places a whole element. Whether this instruction is
+        // that element is read from its own fields. `off` below is a value of
+        // the emitted module, and a constant there is numbered in the module's
+        // table, not by the value it names: `Const(0)` is whichever constant
+        // was made first, which is not a zero, so testing the offset that way
+        // refused nearly every typed load of the title.
+        let at_element = !*offen
+            && *offset == 0
+            && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
             l.i32_of(v)
@@ -17980,7 +17989,7 @@ impl<'a> Lower<'a> {
                 // access, or of the place the host binds the view at, are a
                 // store this does not place, and is refused rather than
                 // written to the wrong element.
-                if !matches!(off, V::Const(0)) {
+                if !at_element {
                     return Err("a typed buffer store at an offset");
                 }
                 return self.typed_store(site, src, index, &vals, count, guard, u);
@@ -18043,7 +18052,7 @@ impl<'a> Lower<'a> {
             // The element is the index the code gives; bytes of an offset in
             // the access or in the place the host binds the view at are not
             // placed.
-            if !matches!(off, V::Const(0)) {
+            if !at_element {
                 return Err("a typed buffer load at an offset");
             }
             if uav {
