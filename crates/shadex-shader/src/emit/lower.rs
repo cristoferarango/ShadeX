@@ -5099,6 +5099,7 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);

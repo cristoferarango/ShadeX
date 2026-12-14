@@ -64,6 +64,14 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// Long waits in play for a drawn key, one line `key milliseconds` each.
+/// The next run ranks outside-window keys by the worst wait recorded here
+/// and by how often the key appears in [`DRAWN_FILE`], so no fixed hash list
+/// is required.
+const WAITS_FILE: &str = "drawn-pipeline-waits.txt";
+/// How many outside-recent keys stay with the recent window when the commit
+/// floor forces the older set empty. Learned from this machine's own files.
+pub(crate) const PRIORITY_PIN_MAX: usize = 64;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -374,7 +382,11 @@ impl Disk {
             self.drawn = keys;
             self.drawn_whole = end;
         }
-        pending.retain(|key| !self.drawn.contains(key));
+        // A key already in the file is written again. The resident set is the
+        // tail (`drawn_most_recent`), and a key drawn this run that stayed at
+        // its old place was left out of that tail: its blob was turned into a
+        // pipeline on the thread that drew it, hundreds of milliseconds into
+        // the frame. One line per key per run moves it to the tail.
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
         self.drawn_whole += batch.len() as u64;
@@ -597,7 +609,7 @@ fn save_to(
             }
         }
     }
-    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
+    if !new_drawn.is_empty() {
         if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
             put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
             return Some(Err(e));
@@ -814,6 +826,7 @@ pub(crate) fn quads() -> HashSet<String> {
 /// The history is appended in draw order, so it is read from its end: the
 /// last keys are what a session draws with (`make::drawn_before` keeps only
 /// those resident).
+#[allow(dead_code)]
 pub(crate) fn drawn_most_recent(most: usize) -> (HashSet<String>, usize) {
     let Some(dir) = super::blobs::dir() else {
         return (HashSet::new(), 0);
@@ -846,6 +859,146 @@ fn most_recent_in(bytes: &[u8], most: usize) -> (HashSet<String>, usize) {
         }
     }
     (keys, history.len())
+}
+
+/// The drawn history split from the last draw backward: the `recent` newest
+/// distinct keys, then up to `older` more, and any `pins` that occur
+/// anywhere in the history and are not already recent. A pin is not invented:
+/// a key absent from the file is left out. The fourth value is the number of
+/// distinct keys.
+pub(crate) fn drawn_layers(
+    recent: usize,
+    older: usize,
+    pins: &[&str],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>, usize) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashSet::new(), HashSet::new(), HashSet::new(), 0);
+    };
+    let Ok(bytes) = std::fs::read(dir.join(DRAWN_FILE)) else {
+        return (HashSet::new(), HashSet::new(), HashSet::new(), 0);
+    };
+    layers_in(&bytes, recent, older, pins)
+}
+
+/// Records a wait of `ms` for `key` so the next run can pin expensive
+/// outside-window pipelines without a hardcoded hash list.
+pub(crate) fn note_drawn_wait(key: &str, ms: u64) {
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || ms == 0 {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let path = dir.join(WAITS_FILE);
+    let line = format!("{key} {ms}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+/// Keys outside `recent` that should stay with that window when older
+/// residency is off: worst recorded wait first, then draw frequency.
+/// Only keys that appear in `drawn` are returned; nothing is invented.
+pub(crate) fn priority_pins_from(
+    drawn: &[u8],
+    waits: &[u8],
+    recent: &HashSet<String>,
+    max: usize,
+) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut freq: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for line in drawn.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.len() == 32 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+            *freq.entry(line.to_owned()).or_default() += 1;
+        }
+    }
+    let mut cost: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for line in waits.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(ms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(ms) = ms.parse::<u64>() else {
+            continue;
+        };
+        let entry = cost.entry(key.to_owned()).or_default();
+        *entry = (*entry).max(ms);
+    }
+    let mut ranked: Vec<(u64, u32, String)> = freq
+        .into_iter()
+        .filter(|(key, _)| !recent.contains(key))
+        .map(|(key, n)| (cost.get(&key).copied().unwrap_or(0), n, key))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    ranked.into_iter().take(max).map(|(_, _, key)| key).collect()
+}
+
+/// Pins learned from this machine's drawn history and wait log.
+pub(crate) fn learned_priority_pins(recent: &HashSet<String>) -> Vec<String> {
+    let Some(dir) = super::blobs::dir() else {
+        return Vec::new();
+    };
+    let Ok(drawn) = std::fs::read(dir.join(DRAWN_FILE)) else {
+        return Vec::new();
+    };
+    let waits = std::fs::read(dir.join(WAITS_FILE)).unwrap_or_default();
+    priority_pins_from(&drawn, &waits, recent, PRIORITY_PIN_MAX)
+}
+
+fn layers_in(
+    bytes: &[u8],
+    recent: usize,
+    older: usize,
+    pins: &[&str],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>, usize) {
+    let (_, whole) = drawn_index(bytes);
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for line in bytes[..whole].split(|&b| b == b'\n').rev() {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() || !seen.insert(line.to_owned()) {
+            continue;
+        }
+        order.push(line.to_owned());
+    }
+    let history = order.len();
+    let mut recent_set = HashSet::new();
+    let mut older_set = HashSet::new();
+    for (i, key) in order.iter().enumerate() {
+        if i < recent {
+            recent_set.insert(key.clone());
+        } else if older_set.len() < older {
+            older_set.insert(key.clone());
+        }
+    }
+    let mut pinned = HashSet::new();
+    for pin in pins {
+        if !seen.contains(*pin) {
+            continue;
+        }
+        older_set.remove(*pin);
+        if !recent_set.contains(*pin) {
+            pinned.insert((*pin).to_owned());
+        }
+    }
+    (recent_set, older_set, pinned, history)
 }
 
 /// The keys of the drawn history, all of them (tests and tools; the resident
@@ -1228,12 +1381,45 @@ mod tests {
             assert!(kept.contains(&key(n)), "the most recent key {n} was dropped");
         }
         assert!(!kept.contains(&key(0)), "an old key was kept over a recent one");
+        let (recent, older, pinned, all) = layers_in(history.as_bytes(), 3, 2, &[&key(0), "absent"]);
+        assert_eq!(all, 10);
+        assert_eq!(recent.len(), 3);
+        assert!(recent.contains(&key(9)));
+        assert_eq!(older.len(), 2);
+        assert!(older.contains(&key(6)) && older.contains(&key(5)));
+        assert_eq!(pinned.len(), 1);
+        assert!(pinned.contains(&key(0)));
+        assert!(!older.contains(&key(0)));
         // A cap of zero keeps nothing, and a short history is kept whole.
         assert!(most_recent_in(history.as_bytes(), 0).0.is_empty());
         assert_eq!(most_recent_in(history.as_bytes(), 99).0.len(), 10);
         // A key being written when the run ended is not a key.
         let torn = format!("{}{}", history, &key(11)[..9]);
         assert_eq!(most_recent_in(torn.as_bytes(), 99).1, 10);
+    }
+
+    #[test]
+    fn priority_pins_rank_waits_then_frequency_without_inventing_keys() {
+        let key = |n: u32| format!("{n:032x}");
+        // key 0 drawn once, key 1 drawn many times, key 2 drawn twice with a long wait.
+        let mut drawn = String::new();
+        drawn.push_str(&format!("{}\n", key(0)));
+        for _ in 0..20 {
+            drawn.push_str(&format!("{}\n", key(1)));
+        }
+        drawn.push_str(&format!("{}\n{}\n", key(2), key(2)));
+        for n in 3..6 {
+            drawn.push_str(&format!("{}\n", key(n)));
+        }
+        let waits = format!("{} 900\n{} 100\n", key(2), key(1));
+        let recent: HashSet<String> = [3u32, 4, 5].into_iter().map(key).collect();
+        let pins = priority_pins_from(drawn.as_bytes(), waits.as_bytes(), &recent, 2);
+        assert_eq!(pins, vec![key(2), key(1)], "worst wait beats frequency; recent keys stay out");
+        assert!(!pins.iter().any(|p| recent.contains(p)));
+        let none = priority_pins_from(drawn.as_bytes(), b"", &recent, 0);
+        assert!(none.is_empty());
+        let invented = priority_pins_from(drawn.as_bytes(), format!("{} 9999\n", key(99)).as_bytes(), &recent, 8);
+        assert!(!invented.iter().any(|p| p == &key(99)), "a wait for an undrawn key is ignored");
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -1690,7 +1876,7 @@ mod tests {
             read_key_file(&dir, DRAWN_FILE),
             HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
         );
-        // Re-noting an existing key and a new key appends only the new key on disk.
+        // Drawing a key again appends it, so the tail is this run's draws.
         {
             let mut guard = noted.lock().unwrap();
             let n = guard.as_mut().unwrap();
@@ -1700,7 +1886,20 @@ mod tests {
         assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        assert_eq!(lines, vec!["aaa", "bbb", "aaa", "ccc"]);
+        let (recent, history) = most_recent_in(raw.as_bytes(), 2);
+        assert_eq!(recent, HashSet::from(["aaa".to_owned(), "ccc".to_owned()]));
+        assert_eq!(history, 3);
+        // A save of only a key the file already holds still moves it to the tail.
+        {
+            let mut guard = noted.lock().unwrap();
+            guard.as_mut().unwrap().fresh_drawn.push("bbb".to_owned());
+        }
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
+        assert_eq!(raw.lines().collect::<Vec<_>>(), vec!["aaa", "bbb", "aaa", "ccc", "bbb"]);
+        let (recent, _) = most_recent_in(raw.as_bytes(), 2);
+        assert_eq!(recent, HashSet::from(["ccc".to_owned(), "bbb".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

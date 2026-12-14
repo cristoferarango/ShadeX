@@ -697,6 +697,16 @@ mod layer_tests {
     }
 
     #[test]
+    fn the_command_line_console_wins_over_the_saved_menu() {
+        // menu_style.ini says Series S. series-x-pc.cmd passes --console series-x.
+        assert_eq!(super::resolve_console(Some(false), Some(true)), (false, "command line"));
+        assert_eq!(super::resolve_console(Some(true), Some(false)), (true, "command line"));
+        assert_eq!(super::resolve_console(None, Some(true)), (true, "settings menu"));
+        assert_eq!(super::resolve_console(None, Some(false)), (false, "settings menu"));
+        assert_eq!(super::resolve_console(None, None), (false, "default"));
+    }
+
+    #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
         for key in LAYER_KEYS {
@@ -713,6 +723,21 @@ pub fn chosen_console(settings: &Path) -> Option<bool> {
         "series-s" => Some(true),
         "series-x" => Some(false),
         _ => None,
+    }
+}
+
+/// Which console a run uses, and the words for the log.
+///
+/// `command_line` is `Some(true)` for Series S and `Some(false)` for Series X
+/// when the process was started with `--console`. That wins over `menu`
+/// (`menu_style.ini`). With neither, the run is Series X.
+pub fn resolve_console(command_line: Option<bool>, menu: Option<bool>) -> (bool, &'static str) {
+    if let Some(series_s) = command_line {
+        return (series_s, "command line");
+    }
+    match menu {
+        Some(series_s) => (series_s, "settings menu"),
+        None => (false, "default"),
     }
 }
 

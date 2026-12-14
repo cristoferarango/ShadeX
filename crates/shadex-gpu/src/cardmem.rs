@@ -127,9 +127,16 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`], while
+    /// the use is at or under the target. Past the target the reserve is
+    /// [`RESERVE_LEAST`]: the full slack would ask the stream to give up
+    /// more while the card is already past its aim.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.used > self.target() {
+            RESERVE_LEAST
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 
     /// The use past which the system starts moving the layer's memory to
@@ -159,6 +166,15 @@ const WALL_MOST: u64 = 640 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+
+/// Free bytes of the streamed textures' heaps above [`RESERVE_LEAST`] while
+/// the use is past the target on a tight budget. An empty heap may be given
+/// back for that many bytes (`crate::texheap::release_empty`). Otherwise
+/// nothing is given back: under the target, or on a card with room, the
+/// spare heap stays for the next stream.
+pub(crate) fn streaming_excess(free: u64, over_target: bool, tight: bool) -> u64 {
+    if over_target && tight { free.saturating_sub(RESERVE_LEAST) } else { 0 }
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -857,6 +873,31 @@ mod tests {
         // Large cards (≥ 9 GiB): thirty-second as before.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
         assert_eq!(f(10 << 30).target(), (10 << 30) - ((10 << 30) / 32));
+    }
+
+    #[test]
+    fn reserve_drops_to_the_least_when_use_is_past_the_target() {
+        let budget = 16 << 30;
+        let under = Figures { budget, system: budget, used: 0 };
+        assert_eq!(under.reserve(), RESERVE_MOST);
+        let at = Figures { budget, system: budget, used: under.target() };
+        assert_eq!(at.reserve(), RESERVE_MOST);
+        let over = Figures { budget, system: budget, used: under.target() + 1 };
+        assert_eq!(over.reserve(), RESERVE_LEAST);
+        // Under the target a mid-size card keeps a sixteenth, inside the clamp.
+        let mid = Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        assert_eq!(mid.reserve(), (8 << 30) / 16);
+    }
+
+    #[test]
+    fn streaming_excess_is_only_free_heap_above_the_least_reserve_when_tight_and_over() {
+        assert_eq!(streaming_excess(0, true, true), 0);
+        assert_eq!(streaming_excess(RESERVE_LEAST, true, true), 0);
+        assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), true, true), 32 << 20);
+        assert_eq!(streaming_excess(400 << 20, true, true), (400 << 20) - RESERVE_LEAST);
+        // A card with room, or one still under its target, keeps the spare heap.
+        assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), true, false), 0);
+        assert_eq!(streaming_excess(RESERVE_LEAST + (32 << 20), false, true), 0);
     }
 
     #[test]

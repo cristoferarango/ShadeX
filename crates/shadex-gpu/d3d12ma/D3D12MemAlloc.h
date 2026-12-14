@@ -1013,6 +1013,15 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /** \brief Destroys completely empty heaps in this pool, up to `maxBytes`.
+
+    A heap that still holds an allocation is left in place. Returns the bytes
+    of heaps destroyed. `maxBytes` of 0 destroys nothing. One empty heap is
+    otherwise kept on purpose (see `BlockVector::m_HasEmptyBlock`); call this
+    only while the process is past the budget it aims to hold.
+    */
+    UINT64 ReleaseEmptyBlocks(UINT64 maxBytes);
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

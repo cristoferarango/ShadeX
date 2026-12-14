@@ -5826,6 +5826,10 @@ public:
 
     void Free(Allocation* hAllocation);
 
+    // Destroys completely empty blocks, up to `maxBytes`. Blocks that still
+    // hold an allocation stay. Returns the bytes destroyed.
+    UINT64 ReleaseEmptyBlocks(UINT64 maxBytes);
+
     HRESULT CreateResource(
         UINT64 size,
         UINT64 alignment,
@@ -6142,6 +6146,7 @@ public:
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
     void SetName(LPCWSTR Name);
+    UINT64 ReleaseEmptyBlocks(UINT64 maxBytes);
 
 private:
     AllocatorPimpl* m_Allocator; // Externally owned object.
@@ -8754,6 +8759,47 @@ void BlockVector::Free(Allocation* hAllocation)
     }
 }
 
+UINT64 BlockVector::ReleaseEmptyBlocks(UINT64 maxBytes)
+{
+    if (maxBytes == 0)
+        return 0;
+
+    Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+    UINT64 released = 0;
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        for (size_t i = m_Blocks.size(); i--; )
+        {
+            if (m_Blocks.size() <= m_MinBlockCount)
+                break;
+            NormalBlock* const pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata == NULL || !pBlock->m_pMetadata->IsEmpty())
+                continue;
+            const UINT64 size = pBlock->m_pMetadata->GetSize();
+            if (size == 0 || released + size > maxBytes)
+                continue;
+            toDelete.push_back(pBlock);
+            m_Blocks.remove(i);
+            released += size;
+        }
+        m_HasEmptyBlock = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            NormalBlock* const pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata != NULL && pBlock->m_pMetadata->IsEmpty())
+            {
+                m_HasEmptyBlock = true;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < toDelete.size(); ++i)
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    return released;
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -9803,6 +9849,13 @@ void PoolPimpl::AddDetailedStatistics(DetailedStatistics& inoutStats)
     m_CommittedAllocations.AddDetailedStatistics(inoutStats);
 }
 
+UINT64 PoolPimpl::ReleaseEmptyBlocks(UINT64 maxBytes)
+{
+    if (m_BlockVector == NULL || maxBytes == 0)
+        return 0;
+    return m_BlockVector->ReleaseEmptyBlocks(maxBytes);
+}
+
 void PoolPimpl::SetName(LPCWSTR Name)
 {
     FreeName();
@@ -10155,6 +10208,12 @@ void Pool::GetStatistics(Statistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetStatistics(*pStats);
+}
+
+UINT64 Pool::ReleaseEmptyBlocks(UINT64 maxBytes)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->ReleaseEmptyBlocks(maxBytes);
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

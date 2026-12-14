@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn shadex_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn shadex_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn shadex_d3d12ma_release_empty(heaps: *mut c_void, max_bytes: u64) -> u64;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -225,6 +226,32 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { shadex_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// Empty pool heaps given back, and their bytes, since the start.
+static EMPTY_RETURNED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Gives back completely empty streaming heaps, up to `max_bytes`. A heap
+/// that still holds a texture stays. Returns the bytes given back.
+pub(crate) fn release_empty(max_bytes: u64) -> u64 {
+    if max_bytes == 0 {
+        return 0;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else { return 0 };
+    // SAFETY: the allocator is live for the run; the call only destroys
+    // heaps whose every piece is free.
+    let released = unsafe { shadex_d3d12ma_release_empty(allocator.0, max_bytes) };
+    if released > 0 {
+        EMPTY_RETURNED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        EMPTY_RETURNED[1].fetch_add(released, std::sync::atomic::Ordering::Relaxed);
+    }
+    released
+}
+
+/// Empty streaming heaps given back since the start: how many calls gave
+/// any back, and the bytes.
+pub(crate) fn empty_returned() -> [u64; 2] {
+    EMPTY_RETURNED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the

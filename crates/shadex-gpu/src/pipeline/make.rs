@@ -63,6 +63,10 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Created by the title after the render phases, while it is playing:
+    /// made and kept from that creation, so the first draw does not rebuild
+    /// the live object on the title thread ([`created`]).
+    play: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -108,6 +112,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            play: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -129,6 +134,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            play: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -198,6 +204,11 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // One the title created while playing ([`created`]): same keep as the
+        // world's load. Without it the worker
+        // that runs this after a warm release only passes the blob over, and
+        // the draw builds the live object while the title waits.
+        let play = !compute && kept_under_commit_guard(self.play.load(Ordering::Relaxed), commit_low);
         // `SHADEX_KEEP_GRAPHICS_PIPELINES` holds every graphics pipeline made
         // for the whole run, and one run made 87,132 of them resident: 11.7 GB
         // of the process's private memory, the size of the blobs on disk, for
@@ -208,7 +219,7 @@ impl Pending {
         // milliseconds, so the guard costs a little of the title's thread and
         // not a fault.
         let always_keep = compute || kept_by_choice(commit_low);
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || play;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -268,9 +279,26 @@ impl Pending {
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = always_keep
-            || (made.is_some()
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+        // An older drawn key is sampled again here, after the object exists, and
+        // is released when the 6 GiB margin or the free RAM floor is already gone.
+        let older = !compute && drawn_plan().older.contains(&self.key);
+        if older {
+            refresh_drawn_commit_guard();
+        }
+        let extended = EXTENDED_HOLD.load(Ordering::Relaxed);
+        let within_budget = resident_graphics_room();
+        let extended_ok = !older || extended;
+        let retained = extended_ok
+            && within_budget
+            && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard);
+        let keep_finished = keep_finished_graphics(
+            always_keep,
+            made.is_some(),
+            older,
+            extended,
+            within_budget,
+            retained,
+        );
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -470,11 +498,20 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 /// above the floor, so a reading near it does not switch the pause on and
 /// off every sample (#2446).
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
+/// Older drawn keys, past the recent window, stay resident only while this
+/// much physical RAM is still free. The recent window keeps the 4 GiB
+/// commit floor on its own.
+const DRAWN_PHYSICAL_FLOOR_BYTES: u64 = 2 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+/// Headroom still at or above 6 GiB, and physical RAM still above its floor,
+/// after the last sample. Older drawn keys are kept only while this holds,
+/// so the margin is read again after objects are created, not only when the
+/// cap is chosen.
+static EXTENDED_HOLD: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
@@ -504,6 +541,98 @@ fn keep_drawn_pipelines_enabled() -> bool {
 /// for the run: nothing releases a kept graphics pipeline, so that figure
 /// could only grow as play drew more.
 const DRAWN_KEPT_MOST: usize = 2_048;
+
+/// One kept graphics pipeline, from a measurement on this machine: 5,401 keys
+/// held about 0.7 GB for the run. The resident cap spends commit headroom
+/// above the 6 GiB floor at this size, and stops. It is not a target to fill.
+fn drawn_pipeline_bytes() -> u64 {
+    (7 * (1u64 << 30) / 10) / 5_401
+}
+
+/// How many keys of the drawn history stay resident.
+///
+/// `fixed` is `SHADEX_KEEP_DRAWN_MOST` when it is set, and then it is the
+/// whole decision. Otherwise `most` (the recent window, 2,048) is what stays
+/// when commit headroom is under 6 GiB or could not be read. At or above that
+/// floor, older drawn keys are kept as well, as many as the headroom above
+/// the floor holds at [`drawn_pipeline_bytes`], and never more than
+/// `history`. Pipelines the title created and never drew are not in
+/// `history`: the catalog stays on disk.
+///
+/// The choice to keep previously drawn pipelines when memory allows, rather
+/// than only a fixed recent window, follows vodka's drawn-tier preload
+/// (skuza-oss/vodka, GPL-3.0, `TIER_DRAWN` / `preload_floor_for`). The byte
+/// cost and the 6 GiB floor are this tree's.
+pub(crate) fn drawn_resident_cap(
+    history: usize,
+    most: usize,
+    fixed: Option<usize>,
+    headroom: Option<u64>,
+    physical: Option<u64>,
+) -> usize {
+    if let Some(n) = fixed {
+        return n.min(history);
+    }
+    let window = most.min(history);
+    let Some(headroom) = headroom else {
+        return window;
+    };
+    if headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES {
+        return window;
+    }
+    if physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES) {
+        return window;
+    }
+    let spare = headroom - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+    let fit = usize::try_from(spare / drawn_pipeline_bytes()).unwrap_or(usize::MAX);
+    history.min(window.max(fit))
+}
+
+/// The startup split of a drawn history: the recent window, the older keys
+/// the cap still holds, and whether those older keys stay after they are
+/// created. One reading of headroom and free RAM decides both, so the count
+/// and the extended flag cannot disagree.
+fn startup_hold(
+    history: usize,
+    most: usize,
+    fixed: Option<usize>,
+    headroom: Option<u64>,
+    physical: Option<u64>,
+) -> (usize, usize, usize, bool) {
+    let cap = drawn_resident_cap(history, most, fixed, headroom, physical);
+    let recent = if fixed.is_some() { cap } else { most.min(history) };
+    let older = cap.saturating_sub(recent);
+    let extended = headroom.is_some_and(|bytes| extended_hold_for(bytes, physical));
+    (cap, recent, older, extended)
+}
+
+/// Whether the object just created stays. An older drawn key stays only
+/// while `extended` is set. Anything a draw already asked for is kept by
+/// [`Pending::release_if_unasked`], which this does not decide.
+fn keep_finished_graphics(
+    always_keep: bool,
+    made: bool,
+    older: bool,
+    extended: bool,
+    within_budget: bool,
+    retained: bool,
+) -> bool {
+    always_keep || (made && (!older || extended) && within_budget && retained)
+}
+
+/// Unasked graphics keeps stop once the planned drawn set, the in-play cap
+/// and the world-load cap are all held.
+fn room_for_another(kept: u64, planned: u64) -> bool {
+    kept < planned.saturating_add(PLAY_CREATE_MAX).saturating_add(WORLD_LOAD_MAX)
+}
+
+/// `SHADEX_KEEP_DRAWN_MOST` when the variable is a number. Unset leaves the
+/// cap to [`drawn_resident_cap`].
+fn drawn_most_fixed() -> Option<usize> {
+    std::env::var("SHADEX_KEEP_DRAWN_MOST")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
 
 /// The cap [`drawn_before`] applies: [`DRAWN_KEPT_MOST`], or what
 /// `SHADEX_KEEP_DRAWN_MOST` says (0 keeps none of the history).
@@ -576,11 +705,23 @@ fn refresh_drawn_commit_guard() {
 /// Serializes [`refresh_drawn_commit_guard`].
 static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
-/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
-/// the log when it changes. Called with [`GUARD_REFRESH`] held.
+fn extended_hold_for(headroom: u64, physical: Option<u64>) -> bool {
+    headroom >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+        && !physical.is_some_and(|bytes| bytes < DRAWN_PHYSICAL_FLOOR_BYTES)
+}
+
 fn apply_drawn_commit_guard(commit: &SystemCommit) {
+    apply_drawn_commit_guard_with(commit, crate::host::available_physical_ram());
+}
+
+/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// the log when it changes. The extended hold is stored on every sample:
+/// the pause flag starts clear and often stays clear, and returning before
+/// the store left the older drawn pipelines released for the whole run.
+fn apply_drawn_commit_guard_with(commit: &SystemCommit, physical: Option<u64>) {
     let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     let paused = drawn_commit_paused(was, commit.headroom());
+    EXTENDED_HOLD.store(extended_hold_for(commit.headroom(), physical), Ordering::Relaxed);
     if paused == was {
         return;
     }
@@ -610,22 +751,55 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+struct DrawnPlan {
+    recent: std::collections::HashSet<String>,
+    older: std::collections::HashSet<String>,
+    pinned: std::collections::HashSet<String>,
+}
+
+fn drawn_plan() -> &'static DrawnPlan {
+    static PLAN: OnceLock<DrawnPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let headroom = SystemCommit::sample().map(|commit| commit.headroom());
+        let physical = crate::host::available_physical_ram();
+        let fixed = drawn_most_fixed();
+        let (_, _, _, history) = super::created::drawn_layers(0, 0, &[]);
+        let (cap, recent_n, older_n, _) =
+            startup_hold(history, drawn_kept_most(), fixed, headroom, physical);
+        let learned = if fixed.is_some() {
+            Vec::new()
+        } else {
+            let (seed, _, _, _) = super::created::drawn_layers(recent_n, 0, &[]);
+            super::created::learned_priority_pins(&seed)
+        };
+        let pin_refs: Vec<&str> = learned.iter().map(|s| s.as_str()).collect();
+        let (recent, older, pinned, history) =
+            super::created::drawn_layers(recent_n, older_n, &pin_refs);
+        let kept = recent.len() + older.len() + pinned.len();
+        tracing::info!(
+            kept,
+            recent = recent.len(),
+            older = older.len(),
+            pinned = pinned.len(),
+            history,
+            left_to_blobs = history.saturating_sub(kept),
+            cap,
+            headroom_mib = headroom.map(|bytes| bytes >> 20),
+            physical_mib = physical.map(|bytes| bytes >> 20),
+            extended = EXTENDED_HOLD.load(Ordering::Relaxed),
+            "pipelines: drawn history kept resident while commit headroom and free RAM hold after each create; SHADEX_KEEP_DRAWN_PIPELINES=0 disables it, SHADEX_KEEP_DRAWN_MOST fixes the count"
+        );
+        DrawnPlan { recent, older, pinned }
+    })
+}
+
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let (drawn, history) = super::created::drawn_most_recent(drawn_kept_most());
-            tracing::info!(
-                count = drawn.len(),
-                history,
-                left_to_blobs = history.saturating_sub(drawn.len()),
-                most = drawn_kept_most(),
-                "pipelines: the most recently drawn graphics pipelines are kept resident; the rest are made from their blobs at their first draw (SHADEX_KEEP_DRAWN_PIPELINES=0 to disable, SHADEX_KEEP_DRAWN_MOST for how many)"
-            );
-            drawn
-        })
-        .contains(key)
+    let plan = drawn_plan();
+    if plan.recent.contains(key) || plan.pinned.contains(key) {
+        return true;
+    }
+    plan.older.contains(key) && EXTENDED_HOLD.load(Ordering::Relaxed)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -690,6 +864,15 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// Unasked graphics keeps stop once the drawn plan, the in-play create cap
+/// and the world-load cap are all held. A draw that already asked still
+/// keeps its object ([`Pending::release_if_unasked`]).
+fn resident_graphics_room() -> bool {
+    let plan = drawn_plan();
+    let planned = (plan.recent.len() + plan.older.len() + plan.pinned.len()) as u64;
+    room_for_another(KEPT_FOR_DRAWS.load(Ordering::Relaxed), planned)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1442,6 +1625,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
+        // The next start ranks outside-window keys by these waits; no fixed
+        // hitch hash list is kept in the binary.
+        super::created::note_drawn_wait(&p.key(), waited.as_millis() as u64);
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1847,9 +2033,12 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`SHADEX_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
-    // unless the title created it during its world's load: a blob on disk
-    // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    // unless the title created it during its world's load or while playing:
+    // a blob on disk is not a live pipeline, so that one is made and kept now.
+    if queue_skips_warmed(
+        p.warmed.load(Ordering::Relaxed),
+        p.world.load(Ordering::Relaxed) || p.play.load(Ordering::Relaxed),
+    ) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1858,9 +2047,10 @@ fn queue(p: &Arc<Pending>) {
 }
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
-/// its blob and released, unless it is kept for the world's load.
-fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
-    warmed && !world
+/// its blob and released, unless `keep` says this creation must become a
+/// live pipeline now (the world's load, or a creation while playing).
+fn queue_skips_warmed(warmed: bool, keep: bool) -> bool {
+    warmed && !keep
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1887,6 +2077,26 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
+    }
+    // The world-load window closes when the render phases are built. A
+    // pipeline the title creates after that, while playing, is one it is
+    // about to draw. Left warmed, [`queue`] skips it and the draw builds the
+    // live object inside [`wait_for`], on the title thread: measured creates
+    // from an existing blob took 80–480 ms there, and a burst of new keys
+    // (frame 5889, queue draining from 165) held the frame for most of a
+    // second. Marked here, the workers start that create at the title's
+    // creation, and the draw finds the object made or already under way.
+    // The cap bounds creations that are never drawn. One a draw does ask for
+    // is kept either way once `asked` is set (`release_if_unasked`).
+    // An object already made does not take a place in the cap: the title
+    // creates those again all through play, and spending the cap on them
+    // would leave a later, still-warmed key to be rebuilt on the draw.
+    if !p.computes()
+        && p.made.get().is_none()
+        && in_play(HOLD.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed))
+        && play_admits(&p)
+    {
+        p.play.store(true, Ordering::Relaxed);
     }
     queue(&p);
     // `SHADEX_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1945,6 +2155,42 @@ fn world_load_admits(p: &Pending) -> bool {
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
 fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+}
+
+/// Creations while playing marked to become a live pipeline at the title's
+/// creation ([`play_admits`]). One a draw asks for stays resident either way;
+/// this bounds the ones created and never drawn. 1,024 objects at the
+/// measured ~134 KB of driver memory each is about 130 MB, and the commit
+/// guard below pauses the mark when Windows headroom is under 4 GiB.
+const PLAY_CREATE_MAX: u64 = 1024;
+
+static PLAY_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether one more creation while playing may be marked to keep.
+fn play_admits(p: &Pending) -> bool {
+    if p.play.load(Ordering::Relaxed) {
+        return true;
+    }
+    let marked = PLAY_MARKED.load(Ordering::Relaxed);
+    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if !play_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+        return false;
+    }
+    PLAY_MARKED.fetch_add(1, Ordering::Relaxed) < PLAY_CREATE_MAX
+}
+
+/// [`play_admits`] for `marked` creations so far and the commit guard.
+fn play_may_mark(marked: u64, commit_low: bool) -> bool {
+    kept_under_commit_guard(marked < PLAY_CREATE_MAX, commit_low)
+}
+
+/// Whether a creation now is the title playing, after the render phases:
+/// the menu's hold is over and the phases are built. The world's load is
+/// the window before that ([`in_world_load`]).
+fn in_play(hold: bool, phases_done: bool) -> bool {
+    !hold && phases_done
 }
 
 /// Whether `SHADEX_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -3444,6 +3690,101 @@ mod tests {
     }
 
     #[test]
+    fn drawn_history_above_the_commit_floor_keeps_more_than_the_recent_window() {
+        let gib = 1u64 << 30;
+        let history = 7_666usize;
+        let most = DRAWN_KEPT_MOST;
+        let ram = Some(32 * gib);
+        assert_eq!(drawn_resident_cap(history, most, Some(0), Some(16 * gib), ram), 0);
+        assert_eq!(drawn_resident_cap(history, most, Some(3_000), Some(16 * gib), ram), 3_000);
+        assert_eq!(drawn_resident_cap(history, most, None, None, ram), most);
+        assert_eq!(drawn_resident_cap(history, most, None, Some(6 * gib - 1), ram), most);
+        assert_eq!(drawn_resident_cap(history, most, None, Some(16 * gib), Some(gib)), most);
+        assert_eq!(drawn_resident_cap(100, most, None, Some(16 * gib), ram), 100);
+        let wide = drawn_resident_cap(history, most, None, Some(16 * gib), ram);
+        assert!(wide > most && wide <= history, "{wide}");
+        let each = drawn_pipeline_bytes();
+        let spare = 16 * gib - DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+        assert!(u64::try_from(wide).unwrap() * each <= spare || wide == history);
+    }
+
+    /// The decision a start uses, with the numbers of this machine's drawn
+    /// history. No catalog and no driver: a 40-minute session is not the test.
+    #[test]
+    fn drawn_residency_is_decided_before_any_object_exists() {
+        let gib = 1u64 << 30;
+        let history = 5_489usize;
+        let most = DRAWN_KEPT_MOST;
+        let plenty = Some(32 * gib);
+        let commit = |headroom: u64| SystemCommit {
+            used: 8 * gib,
+            limit: 8 * gib + headroom,
+            ceiling: 8 * gib + headroom,
+        };
+
+        let (cap, recent, older, extended) = startup_hold(history, most, None, Some(16 * gib), plenty);
+        assert_eq!(cap, history, "enough memory keeps the whole drawn history");
+        assert_eq!(recent, most);
+        assert_eq!(older, history - most);
+        assert!(extended);
+        let planned = (recent + older) as u64;
+        assert!(keep_finished_graphics(false, true, true, extended, true, true));
+        assert!(!keep_finished_graphics(false, true, true, false, true, true), "an older key is released when the extended hold is clear");
+
+        let (low_cap, _, low_older, low_ext) = startup_hold(history, most, None, Some(3 * gib), plenty);
+        assert_eq!(low_cap, most);
+        assert_eq!(low_older, 0);
+        assert!(!low_ext);
+        assert!(drawn_commit_paused(false, 3 * gib));
+
+        let (tight_cap, _, _, tight_ext) = startup_hold(history, most, None, Some(5 * gib), plenty);
+        assert_eq!(tight_cap, most, "between 4 and 6 GiB the older keys are not added");
+        assert!(!tight_ext);
+        assert!(!drawn_commit_paused(false, 5 * gib), "5 GiB does not pause a run that was not paused");
+        assert!(drawn_commit_paused(true, 5 * gib), "a pause stays until 6 GiB");
+        assert!(!drawn_commit_paused(true, 6 * gib));
+
+        let (ram_cap, _, _, ram_ext) = startup_hold(history, most, None, Some(16 * gib), Some(gib));
+        assert_eq!(ram_cap, most);
+        assert!(!ram_ext, "under 2 GiB free RAM the older keys stay on disk");
+
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        EXTENDED_HOLD.store(false, Ordering::Relaxed);
+        apply_drawn_commit_guard_with(&commit(16 * gib), plenty);
+        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(EXTENDED_HOLD.load(Ordering::Relaxed), "the first sample with room sets the hold without a pause change");
+
+        apply_drawn_commit_guard_with(&commit(3 * gib), plenty);
+        assert!(DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(5 * gib), plenty);
+        assert!(DRAWN_COMMIT_LOW.load(Ordering::Relaxed), "5 GiB does not resume a pause");
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(6 * gib), plenty);
+        assert!(!DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        assert!(EXTENDED_HOLD.load(Ordering::Relaxed));
+
+        apply_drawn_commit_guard_with(&commit(16 * gib), Some(gib));
+        assert!(!EXTENDED_HOLD.load(Ordering::Relaxed), "free RAM under 2 GiB clears the hold while commit is fine");
+
+        let kept_plan = history as u64;
+        assert!(room_for_another(0, kept_plan));
+        assert!(room_for_another(kept_plan + PLAY_CREATE_MAX + WORLD_LOAD_MAX - 1, kept_plan));
+        assert!(!room_for_another(kept_plan + PLAY_CREATE_MAX + WORLD_LOAD_MAX, kept_plan), "unasked keeps stop at the plan plus the two caps");
+        assert_eq!(planned, kept_plan);
+
+        let pipeline = Pending::new(Vec::new(), None);
+        pipeline.asked.store(u64::MAX, Ordering::Relaxed);
+        assert!(pipeline.release_if_unasked(false), "an unasked pipeline whose keep failed is released");
+        pipeline.asked.store(4, Ordering::Relaxed);
+        assert!(!pipeline.release_if_unasked(false), "a draw that asked keeps the object");
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        EXTENDED_HOLD.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
         assert!(commit_sample_wanted(false, false, true));
         assert!(!commit_sample_wanted(false, false, false));
@@ -3554,11 +3895,24 @@ mod tests {
     }
 
     #[test]
-    fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
+    fn a_warmed_pipeline_is_queued_again_only_when_this_creation_keeps_it() {
         assert!(!queue_skips_warmed(false, false));
         assert!(!queue_skips_warmed(false, true));
+        // Warmed and not marked: the first draw builds the live object.
         assert!(queue_skips_warmed(true, false));
+        // Marked for the world's load or for a creation while playing.
         assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn play_creations_are_marked_only_after_the_phases_and_under_the_cap() {
+        assert!(!in_play(true, true));
+        assert!(!in_play(false, false));
+        assert!(in_play(false, true));
+        assert!(play_may_mark(0, false));
+        assert!(play_may_mark(PLAY_CREATE_MAX - 1, false));
+        assert!(!play_may_mark(PLAY_CREATE_MAX, false));
+        assert!(!play_may_mark(0, true));
     }
 
     #[test]

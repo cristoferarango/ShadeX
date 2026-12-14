@@ -3314,11 +3314,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
+            // NVIDIA: strip ALLOW_COMPACTION on in-place updates (no post-build
+            // compacted-size query on an update — Xid 109 / CardWait hangs). Keep
+            // the prior compactable bit below so a later COMPACT copy still uses
+            // the full build's compacted size, not a full-size clone past the
+            // title's slot (vodka #66 / larp-amd updates_drop_compaction).
+            if updating && updates_drop_compaction() {
+                flags &= !ALLOW_COMPACTION;
+            }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -3436,8 +3444,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated, prev_compactable) = if updating {
+                let prev = m.get(&job.dest);
+                (
+                    prev.and_then(|s| s.compacted.clone()),
+                    slot,
+                    prev.is_some_and(|s| s.compactable),
+                )
+            } else {
+                (slot, None, false)
+            };
+            let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
             put(
                 m,
                 job.dest,
@@ -3454,7 +3471,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     holds,
                     range,
                     ranges,
-                    compactable,
+                    compactable: stored_compactable,
                     compacted,
                     updated,
                 },
@@ -3597,6 +3614,35 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Whether an in-place update drops `ALLOW_COMPACTION` and its compacted-size
+/// query: discrete NVIDIA only (Xid 109 / CardWait on updated+compacted BLAS).
+/// Other vendors keep the update's flags as D3D12 asks.
+fn updates_drop_compaction() -> bool {
+    static DROP: OnceLock<bool> = OnceLock::new();
+    *DROP.get_or_init(|| crate::host::host().is_some_and(|h| h.is_discrete_nvidia()))
+}
+
+/// Compactability stored on the structure after a build or in-place update.
+/// An update that stripped `ALLOW_COMPACTION` for the D3D12 call still keeps
+/// the full build's compactable record so a later `COMPACT` copy uses the
+/// compacted size, not a full-size clone larger than the title's range.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{ALLOW_COMPACTION, compactable_after_build};
+
+    #[test]
+    fn in_place_update_preserves_prior_compactability() {
+        assert!(compactable_after_build(ALLOW_COMPACTION, false, false));
+        assert!(compactable_after_build(0, true, true));
+        assert!(!compactable_after_build(0, true, false));
+        assert!(!compactable_after_build(0, false, true));
+    }
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.

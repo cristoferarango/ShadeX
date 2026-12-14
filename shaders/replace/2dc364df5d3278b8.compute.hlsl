@@ -725,6 +725,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 10. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
+    // Console ISA (CS_FinalGather_0_1_1_0, code +0x2880): v_and 63,
+    // v_bfe_u32 off 6 width 5, v_bfe_u32 off 11 width 5. Depth is fmac'd
+    // onto the /63 channel, then packed with lshl 6, lshl 11, v_or3.
+    // Not R5G6B5: the low field is 6 bits, and that is where dz goes.
     if (isEvenPix)
     {
         float2 pNdc = float2(

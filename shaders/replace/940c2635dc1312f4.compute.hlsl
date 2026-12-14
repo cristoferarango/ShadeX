@@ -864,6 +864,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 13. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
+    // Same ISA packing as 2dc364df5d3278b8 (CS_FinalGather_1_1_1_0, +0x3588):
+    // bits [5:0] width 6 get dz, [10:6] and [15:11] are the 5-bit fields.
     if (isEvenPix)
     {
         float2 pNdc = float2(

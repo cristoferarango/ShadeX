@@ -1,4 +1,4 @@
-// 34fb51b8a0312e82, compute: Temporal GI reprojection & accumulation (diffuse, specular, translucent, half-res RGB565).
+// 34fb51b8a0312e82, compute: Temporal GI reprojection & accumulation (diffuse, specular, translucent, half-res 6-5-5).
 // Runs every frame in 23/24 windows (0.207 ms avg / 0.318 ms max).
 //
 // Interface (matches translation 1:1):
@@ -563,6 +563,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 9. Half-resolution 6-5-5 temporal accumulation (even pixels only).
+    // Same layout as the FinalGather writers and CS_ScreenProbes_TemporalResolve_ReflectiveCaustics:
+    // [5:0]=6, [10:6]=5, [15:11]=5. Lerp all three, then lshl 6 / lshl 11 / or.
     if (((pix.x | pix.y) & 1u) == 0u)
     {
         uint2 halfPix = pix >> 1u;
@@ -585,10 +587,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             c = lerp(c, p, blendFactor);
         }
 
-        uint p0 = (uint)(63.0f * saturate(c.x));
-        uint p1 = (uint)(31.0f * saturate(c.y));
-        uint p2 = (uint)(31.0f * saturate(c.z));
-        uint packed16 = p0 | (p1 << 6u) | (p2 << 11u);
+        uint packed16 = (uint)(63.0f * saturate(c.x))
+            | ((uint)(31.0f * saturate(c.y)) << 6u)
+            | ((uint)(31.0f * saturate(c.z)) << 11u);
 
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_768.z, NULL_VIEW_SLOT)];
         outHalfTex[halfPix] = asfloat(packed16).xxxx;

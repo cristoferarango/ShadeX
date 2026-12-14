@@ -193,3 +193,15 @@ extern "C" void shadex_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes
         *bytes += s.BlockBytes;
     }
 }
+
+// Destroys completely empty pool heaps, stopping once `max_bytes` would be passed.
+// A heap that still holds a texture stays. Returns the bytes actually given back.
+extern "C" UINT64 shadex_d3d12ma_release_empty(Heaps* heaps, UINT64 max_bytes) {
+    if (!heaps || max_bytes == 0) return 0;
+    UINT64 released = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (!pool || released >= max_bytes) break;
+        released += pool->ReleaseEmptyBlocks(max_bytes - released);
+    }
+    return released;
+}

@@ -132,6 +132,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`SHADEX_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "SHADEX_EARLY_DEPTH_RECOVER",
     "SHADEX_F16_NATIVE",
     "SHADEX_LOOP_REPORT",
     "SHADEX_MESH_EDGE_FLAGS",

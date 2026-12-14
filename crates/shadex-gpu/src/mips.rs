@@ -1698,7 +1698,13 @@ impl Store {
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
+    ///
+    /// Past the target on a tight budget, empty streaming heaps above the
+    /// least reserve are given back once a frame
+    /// ([`release_empty_streaming_heaps`]). That gives card memory back
+    /// without dropping a texture.
     fn trim(&mut self) {
+        release_empty_streaming_heaps();
         if self.kept.is_empty() {
             return;
         }
@@ -1757,6 +1763,34 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Gives back empty streamed-texture heaps while the card is past its
+/// target on a tight budget and those heaps' free bytes sit above the least
+/// reserve ([`crate::cardmem::streaming_excess`]). One look a frame: a keep
+/// can run this on every texture a frame releases. Heaps that still hold a
+/// texture stay. No figures, or no heaps yet: the frame is not spent, so a
+/// later keep in it can look again.
+fn release_empty_streaming_heaps() {
+    let frame = crate::frame::current();
+    static TRIED: AtomicU64 = AtomicU64::new(u64::MAX);
+    if TRIED.load(Relaxed) == frame {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+    let excess = crate::cardmem::streaming_excess(
+        heaps.saturating_sub(taken),
+        f.used > f.target(),
+        crate::cardmem::tight_budget(),
+    );
+    if TRIED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    if excess == 0 {
+        return;
+    }
+    crate::texheap::release_empty(excess);
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,

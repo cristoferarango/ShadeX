@@ -94,13 +94,18 @@ pub fn run(
     // The command line's console, else the one chosen in the settings menu
     // (kept beside the settings file), else Series X.
     let chosen = shadex_hle::settings::chosen_console(&shadex_hle::runtime::title().settings_file());
-    shadex_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let from_command = console.map(|c| matches!(c, Console::SeriesS));
+    shadex_hle::settings::console_from_command_line(from_command.is_some());
+    let (series_s, source) = shadex_hle::settings::resolve_console(from_command, chosen);
+    let console = if series_s { Console::SeriesS } else { Console::SeriesX };
     shadex_hle::console::set(match console {
         Console::SeriesX => shadex_hle::console::Console::SeriesX,
         Console::SeriesS => shadex_hle::console::Console::SeriesS,
     });
-    println!("console        {}", shadex_hle::console::current().name());
+    println!(
+        "console        {} ({source}; --console on the command line wins over menu_style.ini)",
+        shadex_hle::console::current().name()
+    );
     shadex_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = shadex_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
