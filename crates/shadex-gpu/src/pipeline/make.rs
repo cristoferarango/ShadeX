@@ -1913,7 +1913,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // creation, and the draw finds the object made or already under way.
     // The cap bounds creations that are never drawn. One a draw does ask for
     // is kept either way once `asked` is set (`release_if_unasked`).
-    if !p.computes() && in_play(HOLD.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed)) && play_admits(&p)
+    // An object already made does not take a place in the cap: the title
+    // creates those again all through play, and spending the cap on them
+    // would leave a later, still-warmed key to be rebuilt on the draw.
+    if !p.computes()
+        && p.made.get().is_none()
+        && in_play(HOLD.load(Ordering::Relaxed), PHASES_DONE.load(Ordering::Relaxed))
+        && play_admits(&p)
     {
         p.play.store(true, Ordering::Relaxed);
     }
