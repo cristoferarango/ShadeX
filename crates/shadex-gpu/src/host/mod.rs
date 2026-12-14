@@ -661,6 +661,7 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -10799,7 +10800,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], true, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -11293,22 +11294,38 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        drop(self.execute_late_group(lists, order, queue, after, None));
+    }
+
+    /// Split title submissions keep the submission lock across the groups
+    /// so other queues cannot insert work between their sends (`sendprep`).
+    fn execute_late_group<'a>(
+        &'a self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+    ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return;
+            return submitted;
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let n_lists = order.len();
+        let unique = n_lists == lists.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            // Every detached list occurs at least once in `order`. Any
+            // extra entry reuses the same native recording.
+            self.submit(&runs, true, false, queue, after, unique, submitted)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         };
         let most = {
             let mut line = line();
@@ -11333,7 +11350,7 @@ impl Host {
                     .chain(closed_in_line(&sent.closed)),
             );
             in_air_changed(written, by_copy);
-            *flying += order.len();
+            *flying += n_lists;
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
@@ -11363,10 +11380,10 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
         if queue == crate::queues::GRAPHICS {
             crate::dlssfg::graphics_submitted(self, n_lists);
         }
+        Some(submitted)
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -11521,7 +11538,10 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        _unique: bool,
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11541,12 +11561,19 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        // Split groups (`sendprep`) keep the guard across sends.
         let at_lock = std::time::Instant::now();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        // The wait for another thread's preparation is the lock's own
-        // ([`SUBMITTED_WAIT_US`]): the preparing below is charged whole, and
-        // a long frame has to be able to say which of the two it was.
-        SUBMITTED_WAIT_US.fetch_add(at_lock.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let mut submitted = match submitted {
+            Some(g) => g,
+            None => {
+                let g = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                // The wait for another thread's preparation is the lock's own
+                // ([`SUBMITTED_WAIT_US`]): the preparing below is charged whole, and
+                // a long frame has to be able to say which of the two it was.
+                SUBMITTED_WAIT_US.fetch_add(at_lock.elapsed().as_micros() as u64, Ordering::Relaxed);
+                g
+            }
+        };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11564,6 +11591,7 @@ impl Host {
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
+            sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -11749,6 +11777,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -12024,6 +12053,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
+            sendprep::sent(&sent, runs.len());
             working(was_working);
             return Some((submitted, sent));
         }
