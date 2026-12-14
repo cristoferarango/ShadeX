@@ -16204,13 +16204,11 @@ impl Meter {
             // it large is ours to make cheaper.
             let ours = crate::list::call_cost(line_frames);
             let (asks, records) = crate::draw::input_stats(line_frames);
-            let (binds, kept) = crate::draw::bind_stats(line_frames);
             let ours = match ours {
                 Some((ms_a_frame, calls, driver)) => format!(
                     ", the title's calls through the layer {ms_a_frame:.1} ms a frame in {calls:.0} calls ({:.0}% of the \
                      frame, {:.2} us each): {driver:.1} ms of them the driver's own calls, {:.1} ms the layer's \
-                     translation; vertex and index views recorded again {records:.0} of {asks:.0} times a frame; \
-                     stages kept {kept:.0} of {binds:.0} binds a frame",
+                     translation; vertex and index views recorded again {records:.0} of {asks:.0} times a frame",
                     if ms > 0.0 { 100.0 * ms_a_frame / ms } else { 0.0 },
                     if calls > 0.0 { 1e3 * ms_a_frame / calls } else { 0.0 },
                     (ms_a_frame - driver).max(0.0),
