@@ -47,7 +47,7 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 ## Siguiente paso concreto
 
 1. Captura `SHADEX_CARD_TIMES=1` en candidato (script cardtimes) vs play-B → nombrar pase que creció.
-2. Portar `sendprep` (split de submit grueso) con pruebas; medir ADVANCE_US.
-3. Simbolizar ETL (PDB ya en bin); si sigue `***unknown***`, mapear RVA con `dumpbin /HEADERS` + PDB DIA.
+2. Portar `sendprep`: requiere `execute_late_group` + `submit(..., unique, submitted)` como vodka; `host/` ya es módulo. Default con kill-switch.
+3. Simbolizar ETL con el **PDB del mismo exe** que grabó el ETL (partida `557f80f` / `E0FD01E5`); el PDB actual (`A29A191C`) no sirve para esos stacks.
 4. Verificar touch `1f1c95d` con contadores de faults / ALIVE scratch (no asumir).
-5. Azules nocturnos: tras ISA restore, buscar vista B5G6R5 / bloom / otro shader (no reabrir RGB565).
+5. Azules nocturnos: tras ISA restore, buscar vista B5G6R5 / bloom / otro shader (no reabrir packing).
