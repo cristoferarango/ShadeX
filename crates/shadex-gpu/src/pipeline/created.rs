@@ -374,7 +374,11 @@ impl Disk {
             self.drawn = keys;
             self.drawn_whole = end;
         }
-        pending.retain(|key| !self.drawn.contains(key));
+        // A key already in the file is written again. The resident set is the
+        // tail (`drawn_most_recent`), and a key drawn this run that stayed at
+        // its old place was left out of that tail: its blob was turned into a
+        // pipeline on the thread that drew it, hundreds of milliseconds into
+        // the frame. One line per key per run moves it to the tail.
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
         self.drawn_whole += batch.len() as u64;
@@ -597,7 +601,7 @@ fn save_to(
             }
         }
     }
-    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
+    if !new_drawn.is_empty() {
         if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
             put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
             return Some(Err(e));
@@ -1690,7 +1694,7 @@ mod tests {
             read_key_file(&dir, DRAWN_FILE),
             HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
         );
-        // Re-noting an existing key and a new key appends only the new key on disk.
+        // Drawing a key again appends it, so the tail is this run's draws.
         {
             let mut guard = noted.lock().unwrap();
             let n = guard.as_mut().unwrap();
@@ -1700,7 +1704,20 @@ mod tests {
         assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        assert_eq!(lines, vec!["aaa", "bbb", "aaa", "ccc"]);
+        let (recent, history) = most_recent_in(raw.as_bytes(), 2);
+        assert_eq!(recent, HashSet::from(["aaa".to_owned(), "ccc".to_owned()]));
+        assert_eq!(history, 3);
+        // A save of only a key the file already holds still moves it to the tail.
+        {
+            let mut guard = noted.lock().unwrap();
+            guard.as_mut().unwrap().fresh_drawn.push("bbb".to_owned());
+        }
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
+        assert_eq!(raw.lines().collect::<Vec<_>>(), vec!["aaa", "bbb", "aaa", "ccc", "bbb"]);
+        let (recent, _) = most_recent_in(raw.as_bytes(), 2);
+        assert_eq!(recent, HashSet::from(["ccc".to_owned(), "bbb".to_owned()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
