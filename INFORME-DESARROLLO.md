@@ -1,18 +1,18 @@
 # ShadeX — Informe de desarrollo
 
-Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
+Actualizado: 2026-12-14 (`ad54e4a` / `8441ee0` / `b966d4f`)
 
 ## Fase actual (plan maestro)
 
 | Fase | Estado |
 | --- | --- |
 | 1 Pipelines | Validada provisionalmente (5498 residentes, 0 esperas PSO, 0 drops). **No tocar gestor.** Desalojo seguro pendiente. |
-| 2 Memoria / freezes | Touch scratch (`1f1c95d`) instalado; **no** se declara solución total. ETL sin símbolos útiles aún; PDB junto al exe. Criterios de verificación del touch pendientes de partida. |
-| 3 GPU / shaders | Gap **9.2 ms** es tiempo de GPU (mediana 42.5 ms vs cap 33.3). Sin `CARD_TIMES` en candidato. play-B: lighting ~9.4, post ~5.3, gbuffer ~4.4. Script `series-x-pc-cardtimes.cmd` listo. **sendprep** instalado (default `report`). |
-| 4 CPU | Prepare/translation ocultos tras GPU llena; no es el gap de 9.2 ms mientras la cola esté al 100%. `sendprep` mide ADVANCE_US en report; `=1` solapa prep/GPU. |
-| 5 RAM/VRAM | VRAM ~10345/10805 MB en partida; desglose adaptativo pendiente. |
-| 6 Fidelidad | **`95f4874` era WRONG** vs ISA. Restaurado packing **6-5-5** (`ba87c1b`). Respaldo DXIL: `bin\shader-replace-original-pre-rgb565\` (WRONG-rgb565 + ISA-6-5-5 + HLSL pre). Azules de agua: causa abierta (no el packing R5G6B5). |
-| 7 Vodka / larp-amd | Portado: compactabilidad RT (`8213f58`). Candidatos: sendprep (split submit), GPU detile. No importar GI vodka (sigue 6-5-5 depth-low = consola). |
+| 2 Memoria / freezes | Touch scratch + re-touch al sacar del spare (`ad54e4a`). Hitches recientes: Fill + soft faults + VRAM sobre muro. Reserva adaptativa (`b966d4f`). |
+| 3 GPU / shaders | Gap **9.2 ms** es tiempo de GPU (mediana 42.5 ms vs cap 33.3). **sendprep** instalado (default `report`). |
+| 4 CPU | Prepare/translation ocultos tras GPU llena; `sendprep` mide ADVANCE_US en report. |
+| 5 RAM/VRAM | Uso mediano ~10348/10805 MB; holgura min 65. `reserve()` → 256 MB si `used > target` (`b966d4f`). |
+| 6 Fidelidad | Packing GI **6-5-5 ISA** (`ba87c1b`). Azules orilla: **no** era RGB565; causa = solape parcial UAV RGBA32F ↔ RT R11G11B10 en alias pool. Fix vodka #322/#443 portado (`8441ee0`). |
+| 7 Vodka / larp-amd | Portado: RT compact (`8213f58`), shoreline alias (`8441ee0`), sendprep. GPU detile pendiente. |
 | 8 Ultra Realism | Solo investigación; sin integración. |
 
 ## Restricciones vigentes
@@ -23,18 +23,19 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 
 ## Commits recientes
 
-- (nuevo) — `sendprep` + `execute_late_group` (default report; `SHADEX_SEND_AS_PREPARED=1` live).
-- `8213f58` — compactabilidad RT tras update in-place (NVIDIA strip + preserve).
-- `ba87c1b` — restaura packing 6-5-5 probes al ISA.
-- `1f1c95d` — touch de páginas en scratch nuevo.
-- `95f4874` — **revertido en semántica** por `ba87c1b` (no coincidía con productor ISA).
+- `ad54e4a` — re-touch scratch al sacar del spare + contadores.
+- `b966d4f` — reserva VRAM 256 MB si uso > objetivo.
+- `8441ee0` — alias pool: no solape parcial shoreline RGBA32F/R11G11B10 + límite bytes comunes.
+- `b6d7b6e` — `sendprep` + `execute_late_group` (default report).
+- `8213f58` — compactabilidad RT NVIDIA.
+- `ba87c1b` — packing 6-5-5 ISA (revert de `95f4874` RGB565).
 
 ## Binarios
 
 | Archivo | Notas |
 | --- | --- |
 | `shadex.exe` / `shadex.B-funcional-d1e7f328.exe` | Respaldo D1E7F328 |
-| `shadex.candidato-sin-b1.exe` | `A29A191C…` + PDB; ISA DXIL + RT compact + scratch touch |
+| `shadex.candidato-sin-b1.exe` | shoreline alias + reserve adaptativa + re-touch spare |
 | `series-x-pc.cmd` | Juego normal (sin CARD_TIMES) |
 | `series-x-pc-cardtimes.cmd` | Solo profiling de pases (no para FPS) |
 
@@ -47,8 +48,7 @@ Actualizado: 2026-12-14 (`8213f58` / `ba87c1b` / `1f1c95d`)
 
 ## Siguiente paso concreto
 
-1. Captura `SHADEX_CARD_TIMES=1` en candidato vs play-B → pase que creció.
-2. Con `sendprep` en report: leer ADVANCE_US en play.log; si aporta, `SHADEX_SEND_AS_PREPARED=1`.
-3. Simbolizar ETL solo con PDB del mismo exe que lo grabó.
-4. Verificar touch `1f1c95d` (faults/RAM/arranque; no asumir).
-5. Azules nocturnos post-ISA (otra causa).
+1. Jugar de noche en orilla: confirmar que el azul neón desapareció con `8441ee0`.
+2. En hitch.log: Fill/faults deben bajar vs sesión 15:xx; si Fill sigue alto, seguir soft faults fuera de scratch.
+3. `SHADEX_CARD_TIMES=1` candidato vs play-B.
+4. sendprep: si ADVANCE_US ayuda → `SHADEX_SEND_AS_PREPARED=1`.
