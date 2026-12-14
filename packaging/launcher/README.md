@@ -1,15 +1,13 @@
 # Lanzador visual
 
-`ShadeX Launcher.cmd` (en la raíz del paquete) abre el panel. La disposición y la
-paleta son las del panel de VODKA (`vodka-src/launcher/src/shell.css` y
-`main.ts`), no una invención:
+`ShadeX Launcher.cmd` (en la raíz del paquete) abre el panel:
 
 - **Barra lateral de 212 px** con el nombre de marca en itálica negra, pestañas
   de 42 px (Jugar, Juegos, Pantalla, Ajustes, Registro) y el pie con la versión.
 - **Lienzo** (`#141210`) con cabecera de página y las tarjetas de ajustes.
 - **Barra inferior de 72 px**: el estado a la izquierda y los botones a la
   derecha, con «Jugar» relleno del color de acento.
-- Paleta «ember» de VODKA: marco `#0C0B0A`, superficie `#1C1917`, acento
+- Paleta oscura: marco `#0C0B0A`, superficie `#1C1917`, acento
   naranja `#F97316`, radios de 8 y 6 px.
 
 ## Qué hace

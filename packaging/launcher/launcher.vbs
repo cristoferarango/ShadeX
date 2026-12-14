@@ -3,7 +3,7 @@
 
 Dim fso, here, ps1, sh
 Set fso = CreateObject("Scripting.FileSystemObject")
-here = fso.GetParentFolderName(WScript.ScriptFullName)   ' ...\Larp\bin
+here = fso.GetParentFolderName(WScript.ScriptFullName)   ' ...\ShadeX\bin
 ps1 = fso.BuildPath(here, "shadex-launcher.ps1")
 
 If Not fso.FileExists(ps1) Then

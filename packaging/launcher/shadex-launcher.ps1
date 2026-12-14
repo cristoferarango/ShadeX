@@ -1,6 +1,6 @@
 ﻿# ShadeX Launcher - ventana visual.
 #
-# Disposicion tomada del panel de VODKA (launcher/src: shell.css + main.ts):
+# Disposicion del panel de ShadeX:
 #   barra lateral de 212 px con wordmark y pestanas de 42 px; lienzo con
 #   cabecera de pagina; barra inferior de 72 px con el estado a la izquierda y
 #   los botones a la derecha; barra de datos al pie de la pagina Play.
@@ -383,7 +383,7 @@ function Format-Bytes($mb) {
       <Setter Property="FontSize" Value="12.5"/>
     </Style>
 
-    <!-- palabra de marca: italica, negra, mayusculas (como VODKA) -->
+    <!-- palabra de marca: italica, negra, mayusculas -->
     <Style x:Key="Wordmark" TargetType="TextBlock">
       <Setter Property="FontSize" Value="30"/>
       <Setter Property="FontWeight" Value="Black"/>
@@ -501,7 +501,7 @@ function Format-Bytes($mb) {
       </Setter>
     </Style>
 
-    <!-- Play: relleno del acento, como el boton del panel de VODKA -->
+    <!-- Play: relleno del acento -->
     <Style x:Key="Play" TargetType="Button">
       <Setter Property="Foreground" Value="{StaticResource AccentFg}"/>
       <Setter Property="FontSize" Value="14"/>

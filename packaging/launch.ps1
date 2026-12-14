@@ -145,7 +145,7 @@ $env:SHADEX_EXPERIMENTAL_VIRTUAL_HUD = '0'
 $env:SHADEX_VEHICLE_AUTO_CENTER = '0'
 $env:SHADEX_MOUSE_CAMERA = 'direct'
 
-# --- Series X PC: 30 FPS estables en 8–12 GB (Vodka/Larp: share+pack+FG room+residency).
+# --- Series X PC: 30 FPS estables en 8–12 GB (share+pack+FG room+residency).
 # Cap = options.ini (default 30). Look: GI Ray Traced en high — VRAM se corta en heaps, no en look.
 #
 # Salida = EL MONITOR, detectado al arrancar (nada fijo aqui). El motor solo
