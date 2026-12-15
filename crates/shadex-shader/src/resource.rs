@@ -1111,40 +1111,11 @@ impl<'a> Tracer<'a> {
             self.term(inst, soffset)
                 .ok_or("an unknown offset operand")?,
         );
-        // A `soffset` is an addend of the address, never a pointer of its
-        // own: where its value is a root parameter's first dword it is the
-        // offset the code adds (`s_load_dwordx4 s[8:11], s[4:5], s0`, what a
-        // root constant holds). Only a root constant's dword is a place the
-        // host can write in the stage's list before the program runs
-        // ([`Self::root_indexed_view`]); any other base stays refused
-        // rather than read from a place nothing wrote.
-        if let Some(base) = extra.base {
-            if !self.constant_index(base) {
-                return Err("an offset from a root parameter");
-            }
-            (extra.base, extra.dynamic) = (None, Some(base));
+        if extra.base.is_some() {
+            return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
         self.address(lo, hi, extra)
-    }
-
-    /// Whether `v` is a root constant's dword, or that dword shifted left
-    /// (the console's index into a table, `s_lshl_b32 s, s0, 5`): the one
-    /// kind of value a table's offset may be computed from, because the host
-    /// turns it into the places of the stage's list before the program runs
-    /// (the user data dword of the table's place, [`Self::root_indexed_view`],
-    /// and `draw::State::stage_lists`' picks).
-    fn constant_index(&self, v: Value) -> bool {
-        let constant = |v: Value| {
-            self.inputs[v.0 as usize]
-                .and_then(|r| self.param_of(r))
-                .is_some_and(|(p, _)| self.layout[p].root == RootType::Constants)
-        };
-        constant(v)
-            || matches!(
-                self.sop2(v, &["s_lshl_b32"]),
-                Some((_, [Term::Value(x), Term::Const(_)])) if constant(x)
-            )
     }
 
     /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.

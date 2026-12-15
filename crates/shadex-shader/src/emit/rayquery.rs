@@ -670,8 +670,6 @@ mod tests {
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,
-            dword_views: Vec::new(),
-            dword_accesses: 0,            offset_views: Vec::new(),
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),

@@ -30,16 +30,6 @@ pub(super) mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
-/// Typed stores of whole dword channels, which are their dwords through a
-/// raw view of the same bytes, a child module likewise.
-#[path = "dwords.rs"]
-mod dwords;
-
-/// The rule the typed paths read a program's access by
-/// ([`dwords::at_its_element`]), for the tests that hold it to the
-/// instruction's fields.
-#[cfg(test)]
-pub(crate) use dwords::at_its_element;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -84,12 +74,6 @@ pub(crate) struct Lowered {
     pub half_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::half_accesses`].
     pub half_accesses: u32,
-    /// See [`super::HostShader::dword_views`].
-    pub dword_views: Vec<(u8, u32)>,
-    /// See [`super::HostShader::dword_accesses`].
-    pub dword_accesses: u32,
-    /// See [`super::HostShader::offset_views`].
-    pub offset_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
@@ -745,18 +729,6 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
-    /// [`Self::places_as_dwords`], found before the code is lowered: the
-    /// places whose typed accesses the host may serve through a raw view of
-    /// the same bytes ([`super::place::RAW_VIEW`]), and how each is served
-    /// ([`dwords::Dword`]).
-    dword_only: std::collections::BTreeMap<(u8, u32), dwords::Dword>,
-    /// The places whose stores were lowered so
-    /// ([`super::HostShader::dword_views`]), and the stores so lowered.
-    dword_views: std::collections::BTreeSet<(u8, u32)>,
-    dword_accesses: u32,
-    /// The places whose raw view is their only lowering
-    /// ([`dwords::Dword::Required`]; [`super::HostShader::offset_views`]).
-    offset_views: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
@@ -773,9 +745,6 @@ struct Lower<'a> {
     /// Cached [`Self::listed_shift_bounded`] results by
     /// `(block, index, all_tabled, allow_in_heap)`.
     listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
-    /// The metadata word of a table's place ([`super::place`]), by block and
-    /// descriptor load.
-    places: HashMap<(usize, Site, u8), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -1116,7 +1085,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it ? no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -3314,7 +3283,7 @@ fn find_mesh_alloc(
 
 /// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
 /// blocks only some lanes run ([`lane_regions`]), and the lanes it lets go come together again
-/// with those that stay (the branch has a post-dominator) ? the test of a loop each lane
+/// with those that stay (the branch has a post-dominator) – the test of a loop each lane
 /// leaves on its own. Every lane runs such a block once ([`all_lane_blocks`] counts it in),
 /// but a further round holds only the lanes still going around: the threads of a group pass
 /// through it a different number of times, and all of them run on behind the loop. None with
@@ -4576,7 +4545,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known ? no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -5170,8 +5139,8 @@ impl<'a> Lower<'a> {
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves ? DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there ? runs
+            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
@@ -5194,7 +5163,7 @@ impl<'a> Lower<'a> {
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
                     // two waves of 32, a group barrier before every LDS access keeps their order
-                    // ? where every thread of the group gets there (no lane branch around it,
+                    // – where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
                     let lds = |i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
@@ -5219,7 +5188,7 @@ impl<'a> Lower<'a> {
                         let mut lds_ok = !split || within(&all);
                         // A barrier is passed by every thread of the group, each time: not so
                         // in the test of a loop each lane leaves on its own, which the lanes
-                        // pass a different number of times ([`own_loop_tests`]) ? a thread
+                        // pass a different number of times ([`own_loop_tests`]) – a thread
                         // that left early would wait at the barrier behind the loop while the
                         // others wait at this one, and from there on the group's barriers are
                         // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
@@ -5452,10 +5421,6 @@ impl<'a> Lower<'a> {
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
-            dword_only: Default::default(),
-            dword_views: Default::default(),
-            dword_accesses: 0,
-            offset_views: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
@@ -5466,7 +5431,6 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             listed_shifts: HashMap::new(),
-            places: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -6146,7 +6110,6 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
-        self.dword_only = self.places_as_dwords();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -6372,9 +6335,6 @@ impl<'a> Lower<'a> {
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
-            dword_views: std::mem::take(&mut self.dword_views).into_iter().collect(),
-            dword_accesses: self.dword_accesses,
-            offset_views: std::mem::take(&mut self.offset_views).into_iter().collect(),
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
@@ -7965,7 +7925,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2? (a last-place difference).
+    /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -7983,7 +7943,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 ? 32-bit product.
+    /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -7997,12 +7957,12 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 ? anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (?0, and a denormal
-    /// where the host's compare flushes it), and there `x ? x` is +0 too (a denormal's
+    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
+    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -9110,8 +9070,8 @@ impl<'a> Lower<'a> {
 
     /// Where a store of group memory lands, and the guard its lanes need: past
     /// the program's LDS ([`Shader::lds_title`]) the console drops the store,
-    /// so the index is aimed at [`Self::lds_sink`] there ? no control flow, and
-    /// nothing of the program's or of ShadeX's touched ? and where the program's
+    /// so the index is aimed at [`Self::lds_sink`] there — no control flow, and
+    /// nothing of the program's or of ShadeX's touched — and where the program's
     /// LDS leaves no dword free the store keeps the bounds guard instead.
     fn write_index(&mut self, index: V, inside: Option<V>) -> (V, Option<V>) {
         match (self.lds_sink, inside) {
@@ -10186,7 +10146,7 @@ impl<'a> Lower<'a> {
             // there is past it, so RDNA2 reads 0 and drops every write and
             // atomic. ShadeX allocates none (a dword past the declaration
             // would be memory the console program never had), so the reads'
-            // registers take 0 ? the half a `_d16` read keeps, the other ?
+            // registers take 0 — the half a `_d16` read keeps, the other —
             // and a result the console returns reads 0. A read's data
             // operand is not taken: no lane's register is followed anywhere.
             let reads = if name.starts_with("ds_read2") {
@@ -10312,7 +10272,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (?64 for st64).
+        // offsets by the element size (×64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -10384,7 +10344,7 @@ impl<'a> Lower<'a> {
                 // ([`Self::lds_write_bits`]): a compare-exchange loop rather
                 // than a clear and a set, so that two lanes writing the same
                 // byte leave one of their values, as the console's byte
-                // enables do ? a clear and a set could leave their union.
+                // enables do — a clear and a set could leave their union.
                 let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 if name != base {
                     // The data's high half.
@@ -10610,7 +10570,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ?0 first (MODE is not modelled).
+    // flushing them they would order as ±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -13228,105 +13188,6 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The metadata word of the place a buffer descriptor `src` comes from
-    /// ([`super::place`]), if the program picks it from a view table at an
-    /// index it computes: the second dword of the place's record, read with
-    /// the same index the slot is ([`Self::heap_slot`]). `None` for a
-    /// descriptor from the view heap (a table of the host's own has no
-    /// place there), for a root view, for one built from constants, and for
-    /// one whose place the code does not fix: the accesses there keep the
-    /// conversion the program's own code gives, and nothing is guessed.
-    fn place_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        match src {
-            Source::Loaded { load, first } => self.loaded_place(*load, *first),
-            Source::Phi { block, args } => self.place_phi(*block, args, 4),
-            Source::Select { scc, args } => {
-                let [
-                    Source::Loaded { load: a, first: fa },
-                    Source::Loaded { load: b, first: fb },
-                ] = args[..]
-                else {
-                    return Ok(None);
-                };
-                let (Some(set), Some(clear)) = (self.loaded_place(a, fa)?, self.loaded_place(b, fb)?) else {
-                    return Ok(None);
-                };
-                let cond = match self.get(*scc)? {
-                    Val::Bit(x) => x,
-                    _ => return Ok(None),
-                };
-                Ok(Some(self.s.m.select(self.cur, cond, set, clear)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// [`Self::place_word`] of a table load in the current block: its word,
-    /// read once per block and load.
-    fn loaded_place(&mut self, load: Site, first: u8) -> Result<Option<V>, Why> {
-        let a = *self
-            .scalar
-            .get(&load)
-            .ok_or("an untracked descriptor load")?;
-        if self.x.native.layout.get(a.param).map(|p| p.root) != Some(RootType::Table) {
-            return Ok(None);
-        }
-        let key = (self.cur, load, first);
-        if let Some(&v) = self.places.get(&key) {
-            return Ok(Some(v));
-        }
-        let index = self.heap_index(load, first, false)?;
-        // `index <= view_title_limit()`, well inside 2^28 places: the byte
-        // of a record is under 2^31 (the bound [`Self::heap_slot`] keeps).
-        let byte = {
-            let three = self.s.m.i32(3);
-            let c = self.cur;
-            self.s.m.bin(c, Bin::Shl, index, three)
-        };
-        let c = self.cur;
-        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-        let r = self.s.raw_buffer_load_i32(c, h, byte, 2, 8, true);
-        let v = self.s.m.extract(c, r, 1);
-        self.places.insert(key, v);
-        Ok(Some(v))
-    }
-
-    /// [`Self::place_word`] of a descriptor phi: each predecessor's place
-    /// word at its end, picked at the join, at most `depth` joins deep.
-    fn place_phi(&mut self, block: usize, args: &[Source], depth: u32) -> Result<Option<V>, Why> {
-        let p = self.x.p;
-        let mut incoming = Vec::new();
-        for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
-                continue;
-            }
-            let Some(tail) = self.tail[q] else {
-                return Ok(None);
-            };
-            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let here = std::mem::replace(&mut self.cur, at);
-            let word = match arg {
-                Source::Loaded { load, first } => self.loaded_place(*load, *first),
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => self.place_phi(*inner, inner_args, depth - 1),
-                _ => Ok(None),
-            };
-            self.cur = here;
-            let Some(word) = word? else {
-                return Ok(None);
-            };
-            incoming.push((word, at));
-        }
-        let Some(join) = self.block[block] else {
-            return Ok(None);
-        };
-        if incoming.is_empty() {
-            return Ok(None);
-        }
-        let phi = self.s.m.phi(join, self.s.t.i32);
-        self.s.m.set_phi(phi, incoming);
-        Ok(Some(phi))
-    }
-
     /// The host's dword for the buffer view `src` names, if the program
     /// picks it from the view heap: its stride and kind
     /// ([`super::shader::SLOT_STRIDES`]), in the current block.
@@ -13694,14 +13555,11 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
-                // A place of a table is a record of two dwords: the host view
-                // slot the descriptor stands as, then its metadata word
-                // ([`super::place`]).
-                let three = self.s.m.i32(3);
-                let byte = self.s.m.bin(c, Bin::Shl, index, three);
+                let two = self.s.m.i32(2);
+                let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x3ff_fff8 <= 0x7fff_ffc0`.
-                let r = self.s.raw_buffer_load_i32(c, h, byte, 2, 8, true);
+                // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
+                let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
                 self.s.m.extract(c, r, 0)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
@@ -14834,7 +14692,7 @@ impl<'a> Lower<'a> {
                             .get(&(Some(self.cur_ir), g_bool.expect("checked"), false))
                             .copied()
                     {
-                        // P4-4 (4.4): guard ballot already cached for this block ? skip
+                        // P4-4 (4.4): guard ballot already cached for this block — skip
                         // `waveActiveBallot` and exchange only `mine` (2 barriers).
                         let cl = self.console_lane();
                         let k32 = self.s.m.i32(32);
@@ -17534,7 +17392,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 ? the slice).
+    // operand adds 8 × the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -17585,94 +17443,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// [`Self::typed_store`]'s store through one handle (a float one, or
-    /// one of 32-bit integers of `base`'s sign): the whole element written
-    /// where the place's metadata says the store names all its channels
-    /// (nothing is read from it first), and the channels the store does not
-    /// name kept by reading the element and writing it back as it was --
-    /// what DXIL requires of a typed store, whose write mask must be all
-    /// four of its values.
-    #[allow(clippy::too_many_arguments)]
-    fn typed_store_arm(
-        &mut self,
-        site: Site,
-        src: &Source,
-        index: V,
-        iu: V,
-        vals: &[V],
-        count: u32,
-        u: u32,
-        base: u32,
-        floats: bool,
-        channels: Option<V>,
-    ) -> Result<(), Why> {
-        let c = self.cur;
-        let h = self.handle(site, src, false, (10 | u, (4 << 8) | base))?;
-        let name = if floats { "bufferStore.f32" } else { "bufferStore.i32" };
-        // The values the store writes, the opcode's then `kept`'s: a typed
-        // store carries all four, whatever the view's element holds.
-        let store = |l: &mut Self, kept: &[V]| {
-            let c = l.cur;
-            let mut args = vec![h, index, iu];
-            for k in 0..4u32 {
-                let x = if k < count { vals[k as usize] } else { kept[(k - count) as usize] };
-                args.push(if floats { l.as_float(x) } else { l.as_int(x) });
-            }
-            args.push(l.s.m.i8(0xF));
-            let void = l.s.t.void;
-            l.s.op(c, name, Attr::NoUnwind, void, 69, &args);
-        };
-        // Without the place's word, nothing says how many channels the
-        // element has: fewer than four values keep the rest to what the
-        // element holds (as every typed store did before the word).
-        let Some(channels) = channels else {
-            let kept = self.typed_store_kept(h, index, iu, count, u, floats);
-            store(self, &kept);
-            return Ok(());
-        };
-        // The element whole: the store names every channel it has, so its
-        // channels are what the opcode's values leave (the ones past the
-        // element the view drops, DXIL requiring all four).
-        let zero = self.s.m.i32(0);
-        let zeros = vec![zero; 4 - count as usize];
-        // A store of all four channels names every channel an element can
-        // have (the place's word counts one to four): the element is written
-        // whole whatever the word says, and nothing is read first.
-        if count >= 4 {
-            store(self, &zeros);
-            return Ok(());
-        }
-        let fewer = self.s.m.i32(count);
-        let partial = self.s.m.cmp(c, pred::IULT, fewer, channels);
-        let [on_part, on_whole, join] = [(); 3].map(|()| self.s.m.new_block());
-        self.s.m.terminate(self.cur, Term::CondBr(partial, on_part, on_whole));
-        self.cur = on_whole;
-        store(self, &zeros);
-        self.s.m.terminate(self.cur, Term::Br(join));
-        self.cur = on_part;
-        let kept = self.typed_store_kept(h, index, iu, count, u, floats);
-        store(self, &kept);
-        self.s.m.terminate(self.cur, Term::Br(join));
-        self.cur = join;
-        Ok(())
-    }
-
-    /// The values of the channels a typed store of `count` does not name:
-    /// the element read as it is (`count` at least one, four at most).
-    fn typed_store_kept(&mut self, h: V, index: V, iu: V, count: u32, u: u32, floats: bool) -> Vec<V> {
-        if count == 4 {
-            return Vec::new();
-        }
-        let c = self.cur;
-        if u & 0x1000 != 0 {
-            self.s.flags |= flags::TYPED_UAV_LOADS;
-        }
-        let ret = if floats { self.s.t.res_ret } else { self.s.t.res_ret_i32 };
-        let name = if floats { "bufferLoad.f32" } else { "bufferLoad.i32" };
-        let r = self.s.op(c, name, Attr::ReadOnly, ret, 68, &[h, index, iu]);
-        (count..4).map(|k| self.s.m.extract(c, r, k)).collect()
-    }
-
     /// A typed store of `count` channels (`vals`, one VGPR each) into the
     /// view `src` at element `index`: through a handle of the class the host's
     /// table of strides marks the view one ([`Self::integer_view`]: floats,
@@ -17702,113 +17472,63 @@ impl<'a> Lower<'a> {
     /// instruction or under another guard is a different instruction the
     /// wave reaches afterwards), so only a race between waves is exposed, and
     /// a title that writes different channels of one element from different
-    /// groups at once is relying on byte enables a typed UAV cannot express.
+    /// groups at once is relying on byte enables the host cannot express
+    /// through a typed UAV.
     ///
-    /// The exact repair is a per-place dword layout for the views such a store
-    /// is lowered through ([`Self::places_as_dwords`]): where the view's
-    /// channels are whole dwords of an unconverted class
-    /// ([`super::place::Place::whole_dwords`]), the host shows a raw view of
-    /// the same bytes there and sets the word's [`super::place::RAW_VIEW`]
-    /// bit, and the store is [`Self::typed_store_raw`]: its own channels'
-    /// dwords, the console's byte enables, no read. A place the program only
-    /// reaches as whole dwords keeps the typed store as well, for a view the
-    /// host could not twin ([`dwords::Dword::Branch`]); one it also
-    /// reads or addresses at an offset has no typed form and is shown a raw
-    /// view alone ([`dwords::Dword::Required`]). Every other place
-    /// keeps the typed store and its read, since nothing says a view picked
-    /// at run time has that layout.
+    /// The exact repair, if a title needs it, is a per-place dword layout for
+    /// the typed views whose partial stores are lowered (the way
+    /// [`super::Lower::places_read_as_halves`] names the views read as
+    /// halves): with the element's channel widths known, a store of the
+    /// channels that are whole dwords is a `bufferStore` of that dword's
+    /// bytes through a raw view of the same handle, which writes exactly the
+    /// console's byte enables and needs no read. Packed channels (the bytes of
+    /// one dword) would still need the view's conversion, and would keep the
+    /// read-modify-write and this limitation. Nothing here can tell the
+    /// channel widths of a view picked from a table at run time, so the
+    /// repair is a compile-time choice per place and a host check that the
+    /// title's descriptor still has that layout.
     #[allow(clippy::too_many_arguments)]
     fn typed_store(
         &mut self,
         site: Site,
         src: &Source,
         index: Option<V>,
-        off: V,
         vals: &[V],
         count: u32,
         guard: Option<V>,
         u: u32,
-        dword: Option<dwords::Dword>,
     ) -> Result<(), Why> {
         let at = self.begin_guarded(guard);
         let index = index.unwrap_or(self.s.m.i32(0));
         let iu = self.s.m.undef(self.s.t.i32);
-        // The place's metadata word, read once: the channels of its element
-        // (where the program picks the view from a table: the store that
-        // names them all writes the element whole, one that names fewer reads
-        // it first), and whether the host shows a raw view at the place.
-        let word = self.place_word(src)?;
-        let channels = match word {
-            Some(word) => {
-                let c = self.cur;
-                let shift = self.s.m.i32(super::place::CHANNELS_SHIFT);
-                let field = self.s.m.i32(0x3);
-                let one = self.s.m.i32(1);
-                let w = self.s.m.bin(c, Bin::LShr, word, shift);
-                let w = self.s.m.bin(c, Bin::And, w, field);
-                Some(self.s.m.bin(c, Bin::Add, w, one))
+        let mask = self.s.m.i8(0xF);
+        let store = |l: &mut Self, base: u32, floats: bool| -> Result<(), Why> {
+            let c = l.cur;
+            let h = l.handle(site, src, false, (10 | u, (4 << 8) | base))?;
+            let kept = if count == 4 {
+                Vec::new()
+            } else {
+                if u & 0x1000 != 0 {
+                    l.s.flags |= flags::TYPED_UAV_LOADS;
+                }
+                let ret = if floats { l.s.t.res_ret } else { l.s.t.res_ret_i32 };
+                let name = if floats { "bufferLoad.f32" } else { "bufferLoad.i32" };
+                let r = l.s.op(c, name, Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                (0..4).map(|k| l.s.m.extract(c, r, k)).collect()
+            };
+            let mut args = vec![h, index, iu];
+            for k in 0..4u32 {
+                let x = if k < count { vals[k as usize] } else { kept[k as usize] };
+                args.push(if floats { l.as_float(x) } else { l.as_int(x) });
             }
-            None => None,
+            args.push(mask);
+            let void = l.s.t.void;
+            let name = if floats { "bufferStore.f32" } else { "bufferStore.i32" };
+            l.s.op(c, name, Attr::NoUnwind, void, 69, &args);
+            Ok(())
         };
-        let typed = |l: &mut Self| {
-            let channels = channels;
-            l.typed_store_typed(site, src, index, iu, vals, count, u, channels)
-        };
-        // No typed access names the place: the raw view is its only lowering,
-        // and the host shows one (or a null raw view where it has none).
-        if let Some(dwords::Dword::Required) = dword {
-            let word = word.ok_or("a dword store at a place with no word")?;
-            self.typed_store_raw(site, src, index, off, vals, count, u, word, true)?;
-            self.end_guarded(at, &[]);
-            return Ok(());
-        }
-        if dword.is_none() {
-            typed(self)?;
-            self.end_guarded(at, &[]);
-            return Ok(());
-        }
-        // A place the host may serve through a raw view of the same bytes
-        // ([`Self::places_as_dwords`]): where its word says it does, the
-        // store writes its own channels' dwords and nothing else, the
-        // console's byte enables, with no read of the element (this branch
-        // and the typed one join again after).
-        let word = word.ok_or("a dword store at a place with no word")?;
-        let (on_raw, on_typed, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        let bit = self.s.m.i32(super::place::RAW_VIEW);
-        let c = self.cur;
-        let set = self.s.m.bin(c, Bin::And, word, bit);
-        let zero = self.s.m.i32(0);
-        let is_raw = self.s.m.cmp(c, pred::NE, set, zero);
-        self.s.m.terminate(self.cur, Term::CondBr(is_raw, on_raw, on_typed));
-        self.cur = on_raw;
-        self.typed_store_raw(site, src, index, off, vals, count, u, word, false)?;
-        self.s.m.terminate(self.cur, Term::Br(join));
-        self.cur = on_typed;
-        typed(self)?;
-        self.s.m.terminate(self.cur, Term::Br(join));
-        self.cur = join;
-        self.end_guarded(at, &[]);
-        Ok(())
-    }
-
-    /// [`Self::typed_store`]'s typed store: through a handle of the class the
-    /// host's table of strides marks the view one, and with the read of the
-    /// channels the store does not name where the element has more channels
-    /// than the opcode writes.
-    #[allow(clippy::too_many_arguments)]
-    fn typed_store_typed(
-        &mut self,
-        site: Site,
-        src: &Source,
-        index: V,
-        iu: V,
-        vals: &[V],
-        count: u32,
-        u: u32,
-        channels: Option<V>,
-    ) -> Result<(), Why> {
         match self.integer_view(src)? {
-            None => self.typed_store_arm(site, src, index, iu, vals, count, u, 9, true, channels)?,
+            None => store(self, 9, true)?,
             Some((int, signed)) => {
                 let [on_int, on_float] = [(); 2].map(|()| self.s.m.new_block());
                 self.s.m.terminate(self.cur, Term::CondBr(int, on_int, on_float));
@@ -17817,126 +17537,17 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(self.cur, Term::CondBr(signed, on_sint, on_uint));
                 for (block, base) in [(on_uint, 5), (on_sint, 4)] {
                     self.cur = block;
-                    self.typed_store_arm(site, src, index, iu, vals, count, u, base, false, channels)?;
+                    store(self, base, false)?;
                     self.s.m.terminate(self.cur, Term::Br(join));
                 }
                 self.cur = on_float;
-                self.typed_store_arm(site, src, index, iu, vals, count, u, 9, true, channels)?;
+                store(self, 9, true)?;
                 self.s.m.terminate(self.cur, Term::Br(join));
                 self.cur = join;
             }
         }
+        self.end_guarded(at, &[]);
         Ok(())
-    }
-
-    /// [`Self::typed_store`]'s raw store: the `count` channels the opcode
-    /// names, as the dwords they are, at the place's element `index` of the
-    /// raw view the host shows there (`word` marks it,
-    /// [`super::place::RAW_VIEW`]): the console's own byte enables, and
-    /// nothing of the element is read.
-    ///
-    /// Only the layouts the host serves so reach here
-    /// ([`super::place::Place::whole_dwords`]: four-byte channels of a float,
-    /// unsigned or signed class, no packed element), so every channel is one
-    /// dword of the element and the byte offset is the element's size times
-    /// the index, plus the access's own byte `off`, plus the bytes the host's
-    /// raw view begins before the title's (`shader.rs` `SLOT_SHIFTS`).
-    ///
-    /// `required`: the place's raw view is its only lowering
-    /// ([`dwords::Dword::Required`]), which the host must know
-    /// ([`super::HostShader::offset_views`]).
-    #[allow(clippy::too_many_arguments)]
-    fn typed_store_raw(
-        &mut self,
-        site: Site,
-        src: &Source,
-        index: V,
-        off: V,
-        vals: &[V],
-        count: u32,
-        u: u32,
-        word: V,
-        required: bool,
-    ) -> Result<(), Why> {
-        let c = self.cur;
-        let place = self.table_place(src).ok_or("a dword store at a place the code computes")?;
-        self.dword_views.insert(place);
-        self.dword_accesses += 1;
-        if required {
-            self.offset_views.insert(place);
-        }
-        let byte = self.dword_address(src, word, index, off)?;
-        let h = self.handle(site, src, false, (11 | u, 0))?;
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mut args = vec![h, byte, iu];
-        // A float channel's bits and an integer one's are the same dword:
-        // the store writes the values as the integers they are.
-        for k in 0..count {
-            args.push(self.as_int(vals[k as usize]));
-        }
-        args.resize(3 + 4, iu);
-        let mask = self.s.m.i8((1u8 << count) - 1);
-        args.push(mask);
-        let align = self.s.m.i32(4);
-        args.push(align);
-        let void = self.s.t.void;
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-        Ok(())
-    }
-
-    /// The byte address of a typed access through a raw view of the place
-    /// `src` (`word` its metadata word): the element's real size, which only
-    /// the word says, times the element `index`, then the access's own byte
-    /// `off`, then the bytes the host's raw view begins before the title's
-    /// view (`shader.rs` `SLOT_SHIFTS`).
-    ///
-    /// The console's own address is that of a byte: the hardware multiplies
-    /// the index by the view's element and adds the instruction's offset, and
-    /// a typed access of DXIL can name neither the offset nor an element size
-    /// it does not have, so every such access is a raw one at this byte.
-    fn dword_address(&mut self, src: &Source, word: V, index: V, off: V) -> Result<V, Why> {
-        let c = self.cur;
-        let field = self.s.m.i32(super::place::ELEMENT_MASK);
-        let one = self.s.m.i32(1);
-        let element = self.s.m.bin(c, Bin::And, word, field);
-        let element = self.s.m.bin(c, Bin::Add, element, one);
-        let byte = self.s.m.bin(c, Bin::Mul, index, element);
-        let byte = self.s.m.bin(c, Bin::Add, byte, off);
-        Ok(match self.view_shift_bounded(src, false)? {
-            Some((shift, shift_max)) => self.shifted_bounded(byte, shift, shift_max),
-            None => byte,
-        })
-    }
-
-    /// [`Self::typed_store`]'s raw load of a place whose accesses are whole
-    /// dwords ([`dwords::Dword`]): the `count` dwords the opcode names
-    /// at the place's element `index`, the access's own byte `off` and the
-    /// bytes the host's raw view begins before the title's
-    /// ([`Self::dword_address`]). A float channel's bits and an integer one's
-    /// are the same dword, so nothing converts.
-    #[allow(clippy::too_many_arguments)]
-    fn typed_load_raw(
-        &mut self,
-        site: Site,
-        src: &Source,
-        index: V,
-        off: V,
-        count: u32,
-        u: u32,
-        word: V,
-        required: bool,
-    ) -> Result<V, Why> {
-        let c = self.cur;
-        let place = self.table_place(src).ok_or("a dword load at a place the code computes")?;
-        self.dword_views.insert(place);
-        self.dword_accesses += 1;
-        if required {
-            self.offset_views.insert(place);
-        }
-        let byte = self.dword_address(src, word, index, off)?;
-        let h = self.handle(site, src, false, (11 | u, 0))?;
-        let mask = (1u8 << count) - 1;
-        Ok(self.s.raw_buffer_load_i32(c, h, byte, mask, 4, false))
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -18016,20 +17627,20 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg: areg, .. } = *addr else {
             return Err("a buffer address");
         };
+        // A typed access places a whole element. Whether this instruction is
+        // that element is read from its own fields. `off` below is a value of
+        // the emitted module, and a constant there is numbered in the module's
+        // table, not by the value it names: `Const(0)` is whichever constant
+        // was made first, which is not a zero, so testing the offset that way
+        // refused nearly every typed load of the title.
+        let at_element = !*offen
+            && *offset == 0
+            && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
-        // Whether the access names its element and nothing else: no offset
-        // in the instruction, none in a register, and no base of its own (the
-        // `soffset`, which the host's view begins at). A typed access of DXIL
-        // places only a whole element, so any other offset has no typed
-        // lowering ([`Self::dword_place`]'s raw view is the one at a place
-        // whose accesses are whole dwords). Read off the program's own
-        // fields: the offset `off` below is a value of the emitted module,
-        // whose constants are numbered, and one of those is not a zero.
-        let at_element = dwords::at_its_element(inst);
         let mut off = self.s.m.i32(u32::from(*offset));
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;
@@ -18379,17 +17990,10 @@ impl<'a> Lower<'a> {
                 // access, or of the place the host binds the view at, are a
                 // store this does not place, and is refused rather than
                 // written to the wrong element.
-                //
-                // A place whose accesses are whole dwords
-                // ([`Self::places_as_dwords`]) is the exception: the host
-                // shows a raw view of the same bytes at it and the store is
-                // their dwords at the byte the element's real size and the
-                // offset make ([`Self::typed_store_raw`]).
-                let dword = self.dword_place(src, inst);
-                if dword.is_none() && !at_element {
+                if !at_element {
                     return Err("a typed buffer store at an offset");
                 }
-                return self.typed_store(site, src, index, off, &vals, count, guard, u, dword);
+                return self.typed_store(site, src, index, &vals, count, guard, u);
             } else if typed {
                 // A view the host's table of strides marks one of 32-bit
                 // integers (`scalar_uint`), and one the shader moves halves
@@ -18448,42 +18052,33 @@ impl<'a> Lower<'a> {
         let r = if typed {
             // The element is the index the code gives; bytes of an offset in
             // the access or in the place the host binds the view at are not
-            // placed by a typed access. A place whose accesses are whole
-            // dwords is read as the dwords it is, at the byte the element's
-            // real size and the offset make ([`Self::typed_load_raw`]).
-            if let Some(dword) = self.dword_place(src, inst) {
-                let word = self.place_word(src)?.ok_or("a dword load at a place with no word")?;
-                let index = index.unwrap_or(self.s.m.i32(0));
-                let required = dword == dwords::Dword::Required;
-                self.typed_load_raw(site, src, index, off, count, u, word, required)?
+            // placed.
+            if !at_element {
+                return Err("a typed buffer load at an offset");
+            }
+            if uav {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+            }
+            let index = index.unwrap_or(self.s.m.i32(0));
+            if scalar_uint || halves {
+                if let Some(place) = half {
+                    self.half_views.insert(place);
+                    self.half_accesses += 1;
+                }
+                let kind = if scalar_uint { 0x105 } else { 0x405 };
+                let h = self.handle(site, src, false, (10 | u, kind))?;
+                let ret = self.s.t.res_ret_i32;
+                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
             } else {
-                if !at_element {
-                    return Err("a typed buffer load at an offset");
-                }
-                if uav {
-                    self.s.flags |= flags::TYPED_UAV_LOADS;
-                }
-                let index = index.unwrap_or(self.s.m.i32(0));
-                if scalar_uint || halves {
-                    if let Some(place) = half {
-                        self.half_views.insert(place);
-                        self.half_accesses += 1;
-                    }
-                    let kind = if scalar_uint { 0x105 } else { 0x405 };
-                    let h = self.handle(site, src, false, (10 | u, kind))?;
-                    let ret = self.s.t.res_ret_i32;
-                    self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
-                } else {
-                    let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                    self.s.op(
-                        c,
-                        "bufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        68,
-                        &[h, index, iu],
-                    )
-                }
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                )
             }
         } else {
             let mask_bits = (1u8 << count) - 1;
@@ -20877,7 +20472,7 @@ mod walked_tests {
         assert_eq!(MAX_MESH_LDS_DWORDS, 7168, "28 KiB in dwords");
         assert_eq!(lds_limit(false), 8192);
         assert_eq!(lds_limit(true), 7168);
-        // exactly the limit fits, one dword more does not ? for both stages
+        // exactly the limit fits, one dword more does not — for both stages
         assert!(lds_fits(8192, false));
         assert!(!lds_fits(8193, false));
         assert!(lds_fits(7168, true));

@@ -49,7 +49,7 @@ const BUF_FIRST: u8 = crate::descriptor::host::buffer_null::NO_COPY;
 /// the 16 bytes at or below its start (`crate::descriptor::host`
 /// `raw_window`); the count says so.
 pub(crate) const MISMATCH: u8 = crate::descriptor::host::buffer_null::STRUCTURED_OFF_16;
-const REASONS: usize = 22;
+const REASONS: usize = 21;
 const NAMES: [&str; REASONS] = [
     "",
     "no entry",
@@ -72,7 +72,6 @@ const NAMES: [&str; REASONS] = [
     "unordered, copy not writable",
     "structured, not on 16 bytes (read raw)",
     "root view not on 16 bytes, its program adds no bias",
-    "typed view the host cannot make (no typed UAV of its format)",
 ];
 
 /// The path that makes a buffer view ([`path`]): a title slot as the title

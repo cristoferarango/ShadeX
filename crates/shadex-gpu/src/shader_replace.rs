@@ -1295,9 +1295,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
     host.half_accesses = 0;
-    host.dword_views.clear();
-    host.dword_accesses = 0;
-    host.offset_views.clear();
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`shadex_shader::emit::BYTES_IN_HEAP`).
@@ -1394,9 +1391,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
-        dword_views: Vec::new(),
-        dword_accesses: 0,
-        offset_views: Vec::new(),
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),

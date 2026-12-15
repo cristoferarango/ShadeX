@@ -240,11 +240,10 @@ mod on {
         STALE.load(Relaxed) != 0
     }
 
-    /// A bind of `program` reads the list of slots in `words` (a word with
-    /// its top bit set is no slot), a place every `stride` words (a table's
-    /// records hold the slot then the place's metadata); `cpu` gives a
-    /// slot's handle. Said for each stale descriptor a list names, once.
-    pub(crate) fn listed(words: &[u32], stride: usize, cpu: impl Fn(u32) -> usize, program: impl FnOnce() -> String) {
+    /// A bind of `program` reads the list of slots `words` (a word with its
+    /// top bit set is no slot); `cpu` gives a slot's handle. Said for each
+    /// stale descriptor a list names, once.
+    pub(crate) fn listed(words: &[u32], cpu: impl Fn(u32) -> usize, program: impl FnOnce() -> String) {
         if !stale_any() {
             return;
         }
@@ -254,7 +253,7 @@ mod on {
         {
             let mut guard = record();
             let Some(r) = guard.as_mut() else { return };
-            for (k, &word) in words.iter().step_by(stride.max(1)).enumerate() {
+            for (k, &word) in words.iter().enumerate() {
                 if word & (1 << 31) != 0 {
                     continue;
                 }

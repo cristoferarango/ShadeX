@@ -571,15 +571,6 @@ pub(crate) struct TablePlan {
     /// each once; and their dwords as the shader gives them.
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
-    /// The entries the shader stores through a raw view of the same bytes
-    /// (`dword_views`), in order, each once.
-    pub(crate) raw: Vec<u32>,
-    /// The entries whose accesses a raw view of the same bytes alone serves
-    /// (`offset_views`: a typed load, or an access at a byte offset, of
-    /// whole dwords), in order, each once. The place is shown a raw view
-    /// whether or not the title's view can be twinned; where it cannot, a
-    /// null one (`crate::draw`).
-    pub(crate) required: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
@@ -640,14 +631,6 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
-                let raw_dwords: Vec<u32> = host.dword_views.iter().filter(|d| d.0 == slot).map(|d| d.1).collect();
-                let mut raw: Vec<u32> = raw_dwords.iter().map(|d| d / 8).collect();
-                raw.sort_unstable();
-                raw.dedup();
-                let required_dwords: Vec<u32> = host.offset_views.iter().filter(|d| d.0 == slot).map(|d| d.1).collect();
-                let mut required: Vec<u32> = required_dwords.iter().map(|d| d / 8).collect();
-                required.sort_unstable();
-                required.dedup();
                 TablePlan {
                     slot,
                     used,
@@ -656,8 +639,6 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
-                    raw,
-                    required,
                     slot_bits: {
                         let mut bits = Vec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != shadex_shader::emit::EVERY_ENTRY) {

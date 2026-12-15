@@ -3527,10 +3527,6 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
-        // What this card takes typed and raw, format by format: said once,
-        // by architecture, so a limitation is recorded beside the card it
-        // was found on rather than assumed of every card.
-        crate::caps::say(&device, adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -13849,14 +13845,12 @@ impl HostList {
     }
 
     /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
-    /// zero; the shader reads a dword at the list's byte offset. A list's
-    /// records are two dwords a place ([`crate::draw`] `RECORD`), so what it
-    /// takes starts on 8 bytes: a record never straddles two lists.
+    /// zero; the shader reads a dword at the list's byte offset.
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
         if words == 0 {
             return None;
         }
-        let (place, _, data) = self.scratch_at::<8>((words as u64).checked_mul(4)?, true)?;
+        let (place, _, data) = self.scratch_at::<4>((words as u64).checked_mul(4)?, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, data.cast()))
     }
@@ -13875,18 +13869,16 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
-            // A list past a chunk's size (a table whose stage selects many
-            // places, and every list bound with it) takes a chunk of its own
-            // size, which holds it exactly. It is kept with the list's other
-            // chunks, so the next bind of the same size is given it again
-            // ([`SPARE`]) rather than a new buffer each frame; nothing is
-            // placed after it (its size is its use).
-            let chunk = take_chunk(host, len)?;
-            let (data, gpu) = (chunk.data, chunk.gpu);
-            let place = place.then(|| (lent(&chunk.buffer), 0));
-            s.chunks.push((chunk, len));
-            (s.current, s.used) = (s.chunks.len() - 1, len);
-            return Some((place, gpu, data as *mut u8));
+            let (buffer, data, card) = scratch_buffer(host, len)?;
+            if card {
+                touch_mapped_pages(data, len);
+            }
+            name(&buffer, || format!("list scratch {len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let place = place.then(|| (lent(&buffer), 0));
+            self.deferred().hold_upload(buffer, len);
+            return Some((place, gpu, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).

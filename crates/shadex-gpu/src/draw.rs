@@ -467,7 +467,7 @@ pub(crate) struct State {
     /// ([`Seen`]).
     seen: Seen,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none, 0) ? dynamic slot, and the host copy the slot
+    /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
@@ -975,11 +975,6 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
-    /// The metadata word of each of `words`' places ([`crate::place`]: the
-    /// element layout of the view the program reaches there), one per place.
-    /// The list a stage reads holds them, written beside the slots
-    /// ([`State::stage_lists`]).
-    meta: Vec<u32>,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1072,7 +1067,6 @@ impl Built {
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
-        reuse_built_vec(&mut self.meta);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before);
@@ -1152,9 +1146,6 @@ impl Own {
 /// stands, and what the word is.
 struct Entry {
     word: u32,
-    /// The metadata word of the view at the place ([`crate::place`]; 0 for a
-    /// view whose element layout the word does not say).
-    meta: u32,
     owed: bool,
     lasts: Lasts,
     own: Own,
@@ -1237,12 +1228,9 @@ fn strip_table_word_shift(word: u32) -> u32 {
 }
 
 #[inline]
-/// Clears the packed-shift bits of every slot word of a list of records (two
-/// words per place, [`State::put`]): the words are the slots, the ones after
-/// them the places' metadata, which the bits are not a part of.
-fn strip_table_record_shifts(words: &mut [u32]) {
-    for record in words.chunks_exact_mut(2) {
-        record[0] = strip_table_word_shift(record[0]);
+fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = strip_table_word_shift(*w);
     }
 }
 
@@ -1495,68 +1483,20 @@ impl Bits {
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
 
-/// The most places of a table's list still copied so that entries its stage
+/// The most words of a table's list still copied so that entries its stage
 /// reads as slots alone ([`HostShader::slot_views`]) may name single slots:
-/// 4096 places, 32 KiB of records ([`RECORD`]). Past it the list keeps the
-/// heap form. (The reach is the one a four-byte record had at 16 KiB: a list
-/// that named single slots before still does, with the word beside each
-/// slot costing the other 16 KiB.)
-const VIEWED_PLACES_MAX: usize = 4096;
-
-/// The words of a place's record in a stage's list: the host view slot the
-/// descriptor stands as, then its metadata word (`crate::place`). A
-/// program's descriptor at `index` reads them at `8 * index` and
-/// `8 * index + 4` (`shadex_shader::emit` `SLOT_TABLES`).
-const RECORD: usize = 2;
+/// 16 KiB. Past it the list keeps the heap form.
+const VIEWED_WORDS_MAX: usize = 4096;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
-///
-/// A list is grown to the last place its stage selects ([`places_for`]) and
-/// to no more, so this is a guard against a wild constant, not a cap on what
-/// a title may select: 1M places is 8 MiB of records, and every descriptor
-/// heap a D3D12 title holds its resources in is smaller than that. A place
-/// past it is one no heap of the title reaches: the draw is dropped
-/// ([`picks_fit`]) rather than served a place not written.
-const LIST_MOST: u32 = 1 << 20;
-
-/// Whether a table's list holds entry `place`: the places before
-/// [`LIST_MOST`]. A place past it is one the list does not write, and a
-/// buffer load there reads no descriptor at all (past a buffer's end the
-/// load is zero), which is not what the console reads (its table is the
-/// title's): a draw that selects one is dropped ([`picks_fit`] says so
-/// before anything is built).
-fn list_holds(place: u32) -> bool {
-    place < LIST_MOST
-}
-
-/// Whether every place a table's list must write beyond those its program
-/// names (the entries it selects by a root constant, the halves it moves)
-/// is one the list holds ([`list_holds`]). `false`: the draw is dropped
-/// rather than served a place not written: a silent zero descriptor there
-/// would be a quiet approximation, not the title's table.
-fn picks_fit(picks: &[u32]) -> bool {
-    picks.last().is_none_or(|&k| list_holds(k))
-}
-
-/// Whether a list of `places` holds every place `picks` selects: a place
-/// past it would be read from whatever lies there (another list's words).
-fn list_holds_picks(places: usize, picks: &[u32]) -> bool {
-    picks.last().is_none_or(|&k| (k as usize) < places)
-}
-
-/// The places a table's list must have to hold every place a stage selects:
-/// the layout's own count, or the last place selected plus one where that is
-/// past it (a null slot there: `title(k)` names no record past the table).
-fn places_for(count: u32, picks: &[u32]) -> u32 {
-    picks.last().map_or(count, |&k| count.max(k.saturating_add(1)))
-}
+const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
-/// many. Entry k, at `table` + 32?k, is at or past the heap's start as
+/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
 /// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end ? table) / 32).
+/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
@@ -1961,7 +1901,7 @@ impl<'a> HeapPass<'a> {
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
-/// slots, spans and copies ? the stale state is the worse half of the bug.
+/// slots, spans and copies — the stale state is the worse half of the bug.
 static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
@@ -2448,80 +2388,6 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
         .count();
     first..new.len() - tail
 }
-#[cfg(test)]
-mod list_reach_tests {
-    use super::{LIST_MOST, list_holds, list_holds_picks, picks_fit, places_for};
-
-    /// The list holds every place below its most, and not that one.
-    #[test]
-    fn the_last_place_a_list_holds_is_one_below_its_most() {
-        assert!(list_holds(0));
-        assert!(list_holds(LIST_MOST - 1));
-        assert!(!list_holds(LIST_MOST));
-        assert!(!list_holds(u32::MAX));
-    }
-
-    /// A stage that reads no selected place (`picks_fit` of nothing) fits,
-    /// and so does one whose last selected place the list holds; one past
-    /// it does not, however few the others are.
-    #[test]
-    fn a_selected_place_past_the_lists_most_does_not_fit() {
-        assert!(picks_fit(&[]));
-        assert!(picks_fit(&[0]));
-        assert!(picks_fit(&[3, 7, LIST_MOST - 1]));
-        assert!(!picks_fit(&[LIST_MOST]));
-        assert!(!picks_fit(&[0, 5, LIST_MOST]));
-        assert!(!picks_fit(&[u32::MAX]));
-    }
-
-    /// A list of places holds the picks it reaches and not one past its
-    /// last place (that one is read from the words that follow it).
-    #[test]
-    fn a_list_holds_the_places_it_reaches_and_no_more() {
-        assert!(list_holds_picks(1, &[]));
-        assert!(list_holds_picks(4, &[0, 3]));
-        assert!(!list_holds_picks(4, &[4]));
-        assert!(!list_holds_picks(4, &[0, 4]));
-        assert!(!list_holds_picks(0, &[0]));
-        // (A list of one place, the null slot a stage with no table reads.)
-        assert!(list_holds_picks(1, &[0]));
-    }
-
-    /// The list grows to hold a place selected past the layout's own count,
-    /// with a null slot there, and keeps the layout's count otherwise.
-    #[test]
-    fn a_list_grows_to_the_last_place_its_stage_selects() {
-        assert_eq!(places_for(0, &[]), 0);
-        assert_eq!(places_for(7, &[]), 7);
-        assert_eq!(places_for(7, &[0, 3]), 7);
-        assert_eq!(places_for(7, &[7]), 8);
-        assert_eq!(places_for(7, &[0, 9]), 10);
-        assert_eq!(places_for(0, &[2]), 3);
-        // (A place at the list's most still counts as one the list must
-        // hold; `picks_fit` is what refuses it.)
-        assert_eq!(places_for(0, &[LIST_MOST - 1]), LIST_MOST);
-        assert_eq!(places_for(0, &[u32::MAX]), u32::MAX, "no wrap past the last place");
-    }
-
-    /// A table read through a large heap serves places far past the sixteen
-    /// thousand of a small list: the list is grown to the last place the
-    /// stage selects, and only a place past the list's most (one no heap the
-    /// title holds its resources in reaches) is refused.
-    #[test]
-    fn a_selection_deep_in_a_large_heap_fits_the_lists_most() {
-        let deep = [0, 1, 40_000, 300_000];
-        assert!(picks_fit(&deep));
-        assert_eq!(places_for(0, &deep), 300_001);
-        assert_eq!(places_for(1 << 13, &deep), 300_001, "the layout's count is kept where it is larger");
-        // (A list of as many places is 8 bytes a place: what the region
-        // asked for at a bind is, and a region past a chunk's size is given
-        // a buffer of its own.)
-        assert_eq!(places_for(0, &deep) as usize * 8, 2_400_008);
-        assert!(!picks_fit(&[LIST_MOST]));
-        assert!(picks_fit(&[LIST_MOST - 1]));
-    }
-}
-
 #[cfg(test)]
 mod names_the_same_tests {
     use super::{OWED, names_the_same, sized_for};
@@ -5804,7 +5670,7 @@ impl State {
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| list_holds(k)) {
+            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
                 &table_plan.halves
             } else {
                 selected.clear();
@@ -5816,15 +5682,9 @@ impl State {
                 selected.extend_from_slice(&table_plan.halves);
                 selected.sort_unstable();
                 selected.dedup();
-                if !picks_fit(selected) {
-                    // A place the list does not hold reads no descriptor at
-                    // all (a buffer load past its end is 0): the draw is
-                    // dropped rather than served a place the console reads
-                    // from the title's table.
-                    let past = selected.last().copied().unwrap_or(0);
-                    once!(slot, past, "table entry: a draw selects one past the most a table's list holds, it is dropped rather than read from a place not written");
-                    crate::tablefill::add(crate::tablefill::N::Dropped, 1);
-                    return None;
+                if selected.last().is_some_and(|&k| k >= LIST_MOST) {
+                    once!(slot, "table entry: one selected past the most a list holds is not written");
+                    selected.retain(|&k| k < LIST_MOST);
                 }
                 &selected[..]
             };
@@ -5859,23 +5719,11 @@ impl State {
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .filter(|_| built.words.len() <= VIEWED_PLACES_MAX)
+                .filter(|_| built.words.len() <= VIEWED_WORDS_MAX)
                 .collect();
             let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            // The entries the stage stores through a raw view of the same
-            // bytes (`crate::rawviews`): the title's typed view there is one
-            // whose channels are whole dwords, and every access the program
-            // makes through the place is such a store, so the raw view is
-            // shown at the place and its word says it
-            // (`shadex_shader::emit::place::RAW_VIEW`).
-            let raw: Vec<(u32, ResourceType, View)> = if table_plan.raw.is_empty() {
-                Vec::new()
-            } else {
-                raw_places(heap, &self.live, table, &table_plan.raw, &built.entries, &built.at)
-            };
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && raw.is_empty() && table_plan.required.is_empty() && reach as usize <= len {
-                // (The list lies in the chunk as records, two words a place.)
-                starts.push(Placed { slot, source: Source::Table(at), len: len * RECORD, chunk: built.chunk, offset: built.offset });
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
                     once!(
@@ -5887,16 +5735,8 @@ impl State {
                     );
                 }
                 let start = words.len();
-                // A record a place: its word, then its metadata word.
-                words.reserve(2 * len.max(reach as usize));
-                for (k, &word) in built.words.iter().enumerate() {
-                    words.push(word);
-                    words.push(built.meta.get(k).copied().unwrap_or(0));
-                }
-                for _ in len..len.max(reach as usize) {
-                    words.push(host.title_null());
-                    words.push(0);
-                }
+                words.extend_from_slice(&built.words);
+                words.resize(start + len.max(reach as usize), host.title_null());
                 // The word each viewed entry stands as before any slot is
                 // asked for, for the ones no free slot can take.
                 let kept: Vec<u32> = viewed.iter().map(|(k, _)| built.words[*k as usize]).collect();
@@ -5915,12 +5755,9 @@ impl State {
                     let Some(kind) = kind else {
                         continue;
                     };
-                    let (word, meta) = self.twin_entry(list, host, heap_key, view, twin, kind)?;
-                    if let Some(w) = words.get_mut(start + 2 * *k as usize) {
+                    let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                    if let Some(w) = words.get_mut(start + *k as usize) {
                         *w = word;
-                        if let Some(m) = words.get_mut(start + 2 * *k as usize + 1) {
-                            *m = meta;
-                        }
                     }
                 }
                 if table_plan.every_slot {
@@ -5931,71 +5768,15 @@ impl State {
                     // the word as it stands: the bytes' place in the heap
                     // view, whose end D3D12 does not check (a read past the
                     // view's end then reads what lies after it, as before).
-                    let (word, meta) = match self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind) {
-                        Some(found) => found,
-                        // (Not a typed place: no metadata the program may read there.)
-                        None => (kept, 0),
-                    };
-                    if let Some(w) = words.get_mut(start + 2 * k as usize) {
+                    let word = self
+                        .view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)
+                        .unwrap_or(kept);
+                    if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
-                        if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
-                            *m = meta;
-                        }
-                    }
-                }
-                if !raw.is_empty() {
-                    crate::tablefill::add(crate::tablefill::N::RawViews, raw.len() as u64);
-                    for (k, kind, view) in &raw {
-                        let (k, kind, view) = (*k, *kind, view);
-                        let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
-                        }
-                        readable(list, kind, &view, None);
-                        if let Some(w) = words.get_mut(start + 2 * k as usize) {
-                            *w = pack_table_word(index, host);
-                            if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
-                                *m |= shadex_shader::emit::place::RAW_VIEW;
-                            }
-                        }
-                    }
-                }
-                // The entries a raw view alone serves (`required`,
-                // `HostShader::offset_views`: a typed load or an access at a
-                // byte offset of whole dwords): each is shown a raw view of
-                // the bytes, and where the title's view cannot be twinned
-                // ([`raw_places`] found none) a null one, which reads zeros
-                // and drops writes: a raw access through the title's typed
-                // view is a mismatch, and one through another resource's
-                // bytes is not a thing to do. The place's metadata word is
-                // the title's (its element's size is what the index scales
-                // by), marked raw.
-                if !table_plan.required.is_empty() {
-                    for &k in &table_plan.required {
-                        if raw.iter().any(|r| r.0 == k) {
-                            continue;
-                        }
-                        let index = self.single(heap_key, host)?;
-                        host.null_raw_uav_at(index);
-                        crate::tablefill::add(crate::tablefill::N::RawViewsNull, 1);
-                        once!(
-                            slot,
-                            k,
-                            entry = k,
-                            "table entry: a place only a raw view serves (a typed load or a byte offset of whole \
-                             dwords), and the title's view there is not one that can be twinned: shown a null raw \
-                             view, its reads zeros and its writes dropped"
-                        );
-                        if let Some(w) = words.get_mut(start + 2 * k as usize) {
-                            *w = pack_table_word(index, host);
-                            if let Some(m) = words.get_mut(start + 2 * k as usize + 1) {
-                                *m |= shadex_shader::emit::place::RAW_VIEW;
-                            }
-                        }
                     }
                 }
                 if t.replaced {
-                    strip_table_record_shifts(&mut words[start..]);
+                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -6007,7 +5788,7 @@ impl State {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
-                        Source::Own(start) => words[start..start + placed.len].get(2 * k).copied(),
+                        Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & shadex_shader::emit::CONSTANTS_IN_HEAP != 0)
                         && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
@@ -6018,61 +5799,45 @@ impl State {
                 }
             }
         }
-        // A stage that reads no view table here still reads its view: one
-        // place, its record the null slot and no metadata.
+        // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
             words.push(host.title_null());
-            words.push(0);
-            starts.push(Placed { slot: 0, source: Source::Own(0), len: RECORD, chunk: 0, offset: 0 });
+            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put_records(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
         }
-        // One buffer: the stage reads its lists through one raw view, so
-        // they must lie together. The lists of the stage's own, written just
-        // now, are the bind's when every list is in their chunk; otherwise
-        // *every* list of the bind is put in one region asked for whole,
-        // copied there from wherever it stands. A region past a chunk's size
-        // is given a buffer of its own (`HostList::scratch_words`), so a bind
-        // whose lists are large is served as one bind: never are its lists
-        // left one chunk apart, which no root view could reach at once, and
-        // never is a draw dropped for the size of a table.
-        let target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
-        if starts.iter().any(|p| p.chunk != target) {
-            let total: usize = starts.iter().map(|p| p.len).sum();
-            let (chunk, offset, to) = self.place(list, heap_key, host, total)?;
+        // One chunk: that of the stage's own lists, written just now, else
+        // that of the first table's list. Lists elsewhere are copied into
+        // room taken for them together; if that room is in another chunk
+        // (the list's scratch memory has gone on to its next), that chunk
+        // is the bind's and the rest follow: three rounds at most, the
+        // lists in the first chunk, then those in the second.
+        let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        for _ in 0..3 {
+            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
+            if away == 0 {
+                break;
+            }
+            let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
-            for p in starts.iter_mut() {
-                match p.source {
-                    // A table's list is held a word a place, its metadata
-                    // beside it ([`Built`]): the records are written as
-                    // [`State::put`] writes them.
-                    Source::Table(table) => {
-                        let built = self.built_ref(compute, table);
-                        debug_assert_eq!(p.len, RECORD * built.words.len());
-                        // SAFETY: room for `total` words at `to`, of the
-                        // list's scratch memory, which nothing else writes;
-                        // `at` and the list's length are within it.
-                        unsafe {
-                            let mut w = to.add(at);
-                            for (k, &word) in built.words.iter().enumerate() {
-                                *w = word;
-                                *w.add(1) = built.meta.get(k).copied().unwrap_or(0);
-                                w = w.add(RECORD);
-                            }
-                        }
-                    }
-                    Source::Own(start) => {
-                        // SAFETY: as above; the list's own words are records.
-                        unsafe { std::ptr::copy_nonoverlapping(words[start..start + p.len].as_ptr(), to.add(at), p.len) };
-                    }
+            for p in starts.iter_mut().filter(|p| p.chunk != target) {
+                {
+                    let from: &[u32] = match p.source {
+                        Source::Table(table) => &self.built_ref(compute, table).words,
+                        Source::Own(start) => &words[start..start + p.len],
+                    };
+                    // SAFETY: room for `away` words at `to`, of the list's
+                    // scratch memory, which nothing else writes; `at` and
+                    // the list's length are within it.
+                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -6082,20 +5847,18 @@ impl State {
                 }
                 at += p.len;
             }
+            target = chunk;
         }
-        let target = starts[0].chunk;
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
         if crate::shows::stale_any() {
             for p in starts.iter() {
-                // (A table's words are one a place; a list of the stage's
-                // own is records.)
-                let (list_words, stride): (&[u32], usize) = match p.source {
-                    Source::Table(table) => (&self.built_ref(compute, table).words, 1),
-                    Source::Own(start) => (&words[start..start + p.len], RECORD),
+                let list_words: &[u32] = match p.source {
+                    Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, stride, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = match self.list_views.get(&(heap_key, target)) {
@@ -6106,11 +5869,7 @@ impl State {
             }
         };
         if !lone {
-            // The user data dword of a table names its first place: the
-            // shader's `index` is the address over 32, so a place at byte
-            // `offset` is `offset / 8` places in, an `index` of
-            // `(offset / 8) * 32`.
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 4) as u32)));
+            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
         Some(host.gpu_handle(view))
     }
@@ -6148,17 +5907,12 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
-        // A standing list holds a word for every place the stage may read:
-        // one selected now past the places the last build wrote would be
-        // read from whatever lies past the list (another list's words).
-        let holds_picks = list_holds_picks(built.words.len(), reads.picks);
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
-            && built.writes == writes
-            && holds_picks;
+            && built.writes == writes;
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -6188,12 +5942,6 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            // The places a bind selects (a root constant's index, a half the
-            // stage moves) that the layout does not name, past its own: the
-            // list holds them too, a null slot there (as past the heap's end,
-            // `title(k)` names no record), so a program that reads one reads a
-            // descriptor and not the words of another list past this one.
-            let count = places_for(count, reads.picks);
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -6216,8 +5964,6 @@ impl State {
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
-                built.meta.clear();
-                built.meta.resize(count.max(1) as usize, 0);
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
@@ -6282,21 +6028,20 @@ impl State {
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(slot);
-                        Entry { word, meta: 0, owed: false, lasts: Lasts::List, own: Own::Place }
+                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
                         self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
-                changed |= entry.word != built.words[k as usize] || entry.meta != built.meta[k as usize];
+                changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.meta[k as usize] = entry.meta;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 Some(walked(e, &entry))
             })?;
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words, &built.meta)?;
+                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6338,14 +6083,13 @@ impl State {
                     built.made = false;
                     return None;
                 };
-                changed |= entry.word != *word || entry.meta != built.meta[k as usize];
+                changed |= entry.word != *word;
                 *word = entry.word;
-                built.meta[k as usize] = entry.meta;
                 *e = walked(*e, &entry);
             }
             built.owe();
             if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words, &built.meta) else {
+                let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
                 };
@@ -6586,46 +6330,18 @@ impl State {
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset. Each place's record is its word and then
-    /// its metadata word ([`crate::place`]), which is what a stage's program
-    /// reads at `8 * index` and `8 * index + 4`.
+    /// their chunk and byte offset.
     fn put(
         &mut self,
         list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
-        meta: &[u32],
     ) -> Option<(usize, u64)> {
-        let records = words.len().checked_mul(RECORD)?;
-        let (chunk, offset, to) = self.place(list, heap_key, host, records)?;
-        // SAFETY: room for these records of the list's scratch memory, which
-        // nothing else writes.
-        unsafe {
-            let mut at = to;
-            for (k, &word) in words.iter().enumerate() {
-                *at = word;
-                *at.add(1) = meta.get(k).copied().unwrap_or(0);
-                at = at.add(RECORD);
-            }
-        }
-        Some((chunk, offset))
-    }
-
-    /// Records already laid out two words a place ([`State::put`]) written
-    /// into `list`'s scratch memory: their chunk and byte offset.
-    fn put_records(
-        &mut self,
-        list: &HostList,
-        heap_key: usize,
-        host: &crate::descriptor::host::HostHeap,
-        records: &[u32],
-    ) -> Option<(usize, u64)> {
-        debug_assert_eq!(records.len() % RECORD, 0);
-        let (chunk, offset, to) = self.place(list, heap_key, host, records.len())?;
+        let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), to, records.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         Some((chunk, offset))
     }
 
@@ -6694,7 +6410,7 @@ impl State {
         };
         if title.is_none() {
             count(null_kind);
-            return Some(Entry { word: host.title_null(), meta: 0, owed: false, lasts: Lasts::List, own: Own::None });
+            return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
@@ -6714,11 +6430,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                // The view the place names, for its element's layout: one
-                // lookup, where the list is built (never on a bind of a
-                // standing list).
-                let meta = crate::descriptor::view(handle).as_ref().map_or(0, crate::place::word);
-                return Some(Entry { word: pack_table_word(q.index, host), meta, owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -6781,13 +6493,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry {
-                        word: pack_table_word(index, host),
-                        meta: crate::place::word(taken.view()),
-                        owed: ready.is_none(),
-                        lasts,
-                        own: Own::None,
-                    });
+                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -6803,13 +6509,7 @@ impl State {
                     let steady = after(&view, None);
                     count(single_kind);
                     as_constants();
-                    return Some(Entry {
-                        word: pack_table_word(index, host),
-                        meta: crate::place::word(&view),
-                        owed: steady.is_none(),
-                        lasts: lasts_of(steady),
-                        own: Own::Refused,
-                    });
+                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -6821,7 +6521,7 @@ impl State {
                 view
             }
         };
-        let constants = |word: u32| Some(Entry { word, meta: 0, owed: false, lasts: Lasts::List, own: Own::Place });
+        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
         // made.
         if matches!(view, Some(View::Constant(..)))
@@ -6869,7 +6569,7 @@ impl State {
                 }
                 None => {
                     count(null_kind);
-                    Some(Entry { word: host.title_null(), meta: 0, owed: false, lasts: Lasts::List, own: Own::None })
+                    Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
             },
             Some(view) => {
@@ -6887,18 +6587,12 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry {
-                    word: pack_table_word(index, host),
-                    meta: crate::place::word(&view),
-                    owed: steady.is_none(),
-                    lasts: lasts_of(steady),
-                    own: Own::View,
-                })
+                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
                 count(null_kind);
-                Some(Entry { word: host.title_null(), meta: 0, owed: false, lasts: Lasts::List, own: Own::None })
+                Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
             }
         }
     }
@@ -6909,8 +6603,7 @@ impl State {
     /// `slot_views`); the view's
     /// memory made readable as `kind`, the layout's class of the entry. The
     /// null slot where the record names no view; None if no single slot is
-    /// free. The word with it is the metadata word of the view the record
-    /// names ([`crate::place`]; 0 for none).
+    /// free.
     fn view_entry(
         &mut self,
         list: &HostList,
@@ -6918,9 +6611,9 @@ impl State {
         heap_key: usize,
         handle: u64,
         kind: ResourceType,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<u32> {
         let Some(view) = crate::descriptor::view(handle) else {
-            return Some((host.title_null(), 0));
+            return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
@@ -6928,16 +6621,14 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some((pack_table_word(index, host), crate::place::word(&view)))
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
     /// through, shown as `twin`, its unsigned twin (`crate::halves`): a
     /// single slot of the stage's own list; the view's memory made readable
     /// as `kind`, the layout's class of the entry. None if no single slot is
-    /// free. The word with it is the metadata word of the twin the place is
-    /// shown as (`crate::place`), which is the layout the program's
-    /// dword-level access gives the place.
+    /// free.
     fn twin_entry(
         &mut self,
         list: &HostList,
@@ -6946,14 +6637,14 @@ impl State {
         view: &View,
         twin: &View,
         kind: ResourceType,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some((pack_table_word(index, host), crate::place::word(twin)))
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of
@@ -7981,49 +7672,6 @@ fn half_twins(
     twins
 }
 
-/// For the table at `table`, the entries among the shader's dword places
-/// there (`raw`, their dwords, `HostShader::dword_views`) whose view is one
-/// `crate::rawviews::twin` shows raw: (entry, the kind the layout names it
-/// as, the raw view to show at it). A view that is not a typed unordered
-/// access buffer view of whole dword channels has none: its element keeps
-/// the typed store with its read.
-fn raw_places(
-    heap: &crate::descriptor::Heap,
-    live: &crate::descriptor::stage::Live,
-    table: u64,
-    raw: &[u32],
-    entries: &[u32],
-    at: &[u16],
-) -> Vec<(u32, ResourceType, View)> {
-    let mut places = Vec::new();
-    for &dword in raw {
-        let k = dword / 8;
-        let handle = table + u64::from(k) * 32;
-        // (An entry past the heap's end has no record: the list names the
-        // null slot, and nothing is stored through it there.)
-        if heap.index(handle).is_none() || places.iter().any(|p: &(u32, ResourceType, View)| p.0 == k) {
-            continue;
-        }
-        let view = if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, live)
-        {
-            Some(taken.view().clone())
-        } else {
-            crate::descriptor::view(handle)
-        };
-        let Some(twin) = view.as_ref().and_then(crate::rawviews::twin) else {
-            continue;
-        };
-        let kind = at
-            .get(k as usize)
-            .and_then(|&i| usize::from(i).checked_sub(1))
-            .and_then(|i| entries.get(i))
-            .map_or(ResourceType::Uav, |&e| entry_kind(e));
-        places.push((k, kind, twin));
-    }
-    places
-}
-
 /// The kind a list's entry is made readable as: its class in the table's
 /// layout ([`Built::entries`]).
 fn entry_kind(entry: u32) -> ResourceType {
@@ -8884,7 +8532,7 @@ mod tests {
                     return Some(entry | OWED);
                 }
                 walked_slots.push(entry);
-                Some(walked(entry, &Entry { word: 0, meta: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
+                Some(walked(entry, &Entry { word: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
             })
             .unwrap();
         assert_eq!(walked_slots, [64, 1]);
@@ -9484,7 +9132,7 @@ mod picks_tests {
 mod table_word_tests {
     use super::{
         PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
-        strip_table_record_shifts, table_word_slot,
+        strip_table_words_shifts, table_word_slot,
     };
 
     #[test]
@@ -9524,24 +9172,18 @@ mod table_word_tests {
         assert_eq!(strip_table_word_shift(heap_word), heap_word);
 
         // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
-        // (A list's records hold a place's slot then its metadata word.)
         let mut table = vec![
             pack_shift_into_word(123, 0),
-            0,
             pack_shift_into_word(456, 4),
-            0,
             pack_shift_into_word(789, 8),
-            0,
             pack_shift_into_word(999_999, 12),
-            0,
             heap_word,
-            0,
         ];
         assert!(has_packed_shift(&table));
-        strip_table_record_shifts(&mut table);
+        strip_table_words_shifts(&mut table);
         assert!(!has_packed_shift(&table));
-        assert_eq!(table, vec![123, 0, 456, 0, 789, 0, 999_999, 0, heap_word, 0]);
-        assert_eq!(table[6] & PACKED_SLOT_MASK, 999_999);
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));

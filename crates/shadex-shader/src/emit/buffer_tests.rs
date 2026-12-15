@@ -183,28 +183,6 @@ mod gpu {
         ]
     }
 
-    /// [`mubuf`] with the offset's own fields: `offen` (the offset in the
-    /// register `vaddr` adds), and `soffset` a scalar register (`128 + n`) or
-    /// the null one (`128`), which the encoding writes as `0x80`.
-    const fn mubuf_offset(
-        op: u8,
-        vdata: u8,
-        vaddr: u8,
-        srsrc: u8,
-        offen: bool,
-        soffset: u8,
-        byte_off: u16,
-    ) -> [u32; 2] {
-        [
-            0x38 << 26
-                | (op as u32 >> 7 & 1) << 25
-                | (op as u32 & 0x7F) << 18
-                | (offen as u32) << 12
-                | (byte_off as u32 & 0xFFF),
-            (soffset as u32) << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
-        ]
-    }
-
     /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], s<soffset>`.
     const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
@@ -348,28 +326,6 @@ mod gpu {
     /// puts ShadeX's own dwords (the wave counter, the write sink) past the
     /// program's LDS.
     fn build_cs_lds(body: &[u32], granules: u32, threads: u32, wave64: bool) -> HostShader {
-        let parts = cs_lds_parts(body, granules, threads, wave64);
-        lowered_checked(parts.0, parts.1, parts.2, parts.3, parts.4, true, |_| {})
-    }
-
-    /// The program [`build_cs_lds`] builds, its translation tried and its
-    /// answer as it comes: for a program the translation refuses (a lane
-    /// mask whose ballot it will not compute, say) the `Unsupported` place,
-    /// documented by the tests that hold it refused rather than mistranslated.
-    fn build_cs_lds_tried(body: &[u32], granules: u32, threads: u32, wave64: bool) -> Result<HostShader, String> {
-        let (native, p, st, res, io) = cs_lds_parts(body, granules, threads, wave64);
-        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-        super::super::emit(&c, &native, &p, &st, &io, &res).map_err(|e| format!("{e}"))
-    }
-
-    /// The parts [`build_cs_lds`] hands the translation.
-    #[allow(clippy::type_complexity)]
-    fn cs_lds_parts(
-        body: &[u32],
-        granules: u32,
-        threads: u32,
-        wave64: bool,
-    ) -> (NativeProgram, ir::Program, crate::structure::Structured, resource::Resources, crate::io::Io) {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -421,7 +377,7 @@ mod gpu {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
-        (native, p, st, res, io)
+        lowered_checked(native, p, st, res, io, true, |_| {})
     }
 
     /// `native`'s program lowered (`emitted`: through `emit`'s retries) into
@@ -471,8 +427,6 @@ mod gpu {
             root_indexed_views: res.root_indexed_views.clone(),
             half_views: l.half_views,
             half_accesses: l.half_accesses,
-            dword_views: l.dword_views,
-            dword_accesses: l.dword_accesses,            offset_views: l.offset_views,
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
@@ -569,16 +523,12 @@ mod gpu {
             body.extend(mubuf(op, 1, 5, 12, true, 0)); // store the first channels of v1..
             let shader = build_cs_with_table_entry(&body, false, Some((0, ResourceType::Uav)), |lowered| {
                 // A store of four channels reads nothing first; one of fewer
-                // writes the element whole where the place's word says the
-                // store names all its channels (the word counts 1..4, so the
-                // code cannot know), and reads the view's four in the other
-                // arm, keeping those the opcode does not name, and stores all
-                // four under a full mask (the validator lets a typed UAV
-                // store write nothing less).
+                // reads the view's four, keeps those the opcode does not
+                // name, and stores all four under a full mask (the validator
+                // lets a typed UAV store write nothing less).
                 let store = ("dx.op.bufferStore.f32".to_owned(), [0x100a, 0x409], Some(15));
                 let mut want = Vec::new();
                 if channels < 4 {
-                    want.push(store.clone());
                     want.push(("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None));
                 }
                 want.push(store);
@@ -686,357 +636,6 @@ mod gpu {
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// A typed store whose view the program loads from a table reads the
-    /// place's metadata word with the slot: the record's second dword, at
-    /// `8 * index + 4` (the slot at `8 * index`; `draw::RECORD`), which is why
-    /// a table place's slot and word are one `rawBufferLoad.i32` of two
-    /// dwords each. The word's channels field (shifted down
-    /// `place::CHANNELS_SHIFT` bits, masked to two) decides whether the store
-    /// writes the element whole or must read the rest of it first: DXIL
-    /// refuses a typed store of fewer than all four values with a mask that is
-    /// not all four ("store on typed uav must write to all four components of
-    /// the UAV"), so a partial store writes the element back as it read it,
-    /// and a whole one need not read it at all.
-    #[test]
-    fn a_typed_store_through_a_table_place_reads_the_record_metadata_word() {
-        // v1 = 1.0, v2 = 2.0; buffer_store_format_xy of them at element v0
-        // through the descriptor place 0 of the table loaded into s[8:11].
-        let body = {
-            let mut b = Vec::new();
-            b.extend_from_slice(&vop1_lit(0x01, 1, 1.0f32.to_bits()));
-            b.extend_from_slice(&vop1_lit(0x01, 2, 2.0f32.to_bits()));
-            b.extend_from_slice(&mubuf(0x05, 1, 0, 8, true, 0));
-            b
-        };
-        let (_, ops) = super::super::shader::recording(|| build_valu_cs(&body));
-        // Two stores, one per arm of the branch on the word's channels: the
-        // element whole, or read and written back. (The place's slot and its
-        // word are the two dwords of one record: see the runtime test below.)
-        assert_eq!(ops.iter().filter(|o| *o == "bufferStore.f32").count(), 2, "a store per arm: {ops:?}");
-        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "the kept arm reads first: {ops:?}");
-        // A store of all four channels writes the element whole: one store,
-        // no read, the word's channels field no longer a branch.
-        let (_, whole) = super::super::shader::recording(|| {
-            build_valu_cs(&{
-                let mut b = Vec::new();
-                for k in 0..4u8 {
-                    b.extend_from_slice(&vop1_lit(0x01, 1 + k, (k as f32).to_bits()));
-                }
-                b.extend_from_slice(&mubuf(0x07, 1, 0, 8, true, 0));
-                b
-            })
-        });
-        assert_eq!(whole.iter().filter(|o| *o == "bufferStore.f32").count(), 1, "four channels: one store: {whole:?}");
-        assert!(!whole.iter().any(|o| o == "bufferLoad.f32"), "four channels: nothing read first: {whole:?}");
-    }
-
-    /// A table place every access of which is a store of whole dwords at its
-    /// element is stored through a raw view of the same bytes where the host
-    /// shows one (`RAW_VIEW`) and through the typed view where it does not:
-    /// the raw store writes its own channels' dwords, the console's byte
-    /// enables, and reads nothing of the element. The host is told the place
-    /// (`dword_views`) and not told a raw view is its only lowering.
-    #[test]
-    fn a_store_of_whole_dwords_takes_the_raw_arm_where_the_word_says_so() {
-        let mut body = vec![vop1(0x001, 5, 128)]; // element v0
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 480 * 4;
-        body.extend(descriptor);
-        body.extend(mubuf(0x05, 1, 5, 12, true, 0)); // format_xy of v[1:2]
-        let (shader, ops) = super::super::shader::recording(|| {
-            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
-                assert_eq!(lowered.dword_views, [(1, 480)], "the place the host twins");
-                assert!(lowered.offset_views.is_empty(), "no access at a byte offset");
-            })
-        });
-        assert_eq!(ops.iter().filter(|o| *o == "bufferStore.f32").count(), 2, "a store per arm: {ops:?}");
-        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "the kept arm reads first: {ops:?}");
-        // The raw arm is emitted before the typed one, and is no read.
-        let raw = ops.iter().position(|o| *o == "rawBufferStore.i32").expect("a raw store");
-        let typed = ops.iter().position(|o| *o == "bufferStore.f32").expect("the typed arm");
-        assert!(raw < typed, "the raw arm first: {ops:?}");
-        validate_dxil(&shader.dxil, "a store of whole dwords through a raw view");
-    }
-
-    /// A store at a byte offset of its element is its dwords at that byte
-    /// through the raw view alone: no typed access names the place (a typed
-    /// store writes the element the code gives), so no typed arm is emitted,
-    /// and the host is told the place (`offset_views`) to show one there
-    /// whether or not the title's view can be twinned.
-    #[test]
-    fn a_store_at_a_byte_offset_is_its_dwords_at_that_byte() {
-        let mut body = vec![vop1(0x001, 5, 128)];
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 480 * 4;
-        body.extend(descriptor);
-        body.extend(mubuf(0x04, 1, 5, 12, true, 8)); // format_x at byte 8
-        let (shader, ops) = super::super::shader::recording(|| {
-            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
-                assert_eq!(lowered.dword_views, [(1, 480)]);
-                assert_eq!(lowered.offset_views, [(1, 480)], "the raw view is the place's only lowering");
-            })
-        });
-        // (The program's own trailing dword store is a raw one too: two of them, and none typed.)
-        assert_eq!(ops.iter().filter(|o| *o == "rawBufferStore.i32").count(), 2, "the store and the program's trailing one: {ops:?}");
-        assert!(!ops.iter().any(|o| o == "bufferStore.f32"), "no typed arm at an offset: {ops:?}");
-        validate_dxil(&shader.dxil, "a store of whole dwords at a byte offset");
-    }
-
-    /// A load at a byte offset of its element is its dwords there: the place
-    /// has no typed lowering for it either, and the host is told so.
-    #[test]
-    fn a_load_at_a_byte_offset_is_its_dwords() {
-        let mut body = vec![vop1(0x001, 5, 128)];
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 480 * 4;
-        body.extend(descriptor);
-        body.extend(mubuf(0x01, 0, 5, 12, true, 4)); // format_xy at byte 4
-        let (shader, ops) = super::super::shader::recording(|| {
-            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
-                assert_eq!(lowered.offset_views, [(1, 480)]);
-                // No typed access names the place: nothing goes through a typed load.
-                assert!(lowered.typed_buffer_accesses.is_empty(), "{:?}", lowered.typed_buffer_accesses);
-            })
-        });
-        assert!(!ops.iter().any(|o| o == "bufferLoad.f32"), "no typed load at an offset: {ops:?}");
-        // The place's record and the two channels' dwords, all raw.
-        assert!(ops.iter().filter(|o| *o == "rawBufferLoad.i32").count() >= 5, "{ops:?}");
-        validate_dxil(&shader.dxil, "a load of whole dwords at a byte offset");
-    }
-
-    /// A load at the place's element is the typed view's: it places the
-    /// element exactly, and the host is told nothing of the place, so no raw
-    /// view is made there and a store beside it keeps its read.
-    #[test]
-    fn a_load_at_its_element_stays_typed() {
-        let mut body = vec![vop1(0x001, 5, 128)];
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 480 * 4;
-        body.extend(descriptor);
-        body.extend(mubuf(0x00, 0, 5, 12, true, 0)); // format_x of the element
-        let (_, ops) = super::super::shader::recording(|| {
-            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
-                assert!(lowered.dword_views.is_empty(), "no raw view at the place");
-                assert!(lowered.offset_views.is_empty());
-                assert_eq!(
-                    lowered.typed_buffer_accesses.first(),
-                    Some(&("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None))
-                );
-            })
-        });
-        // The place's word is read raw (its record); nothing of the view is.
-        assert_eq!(ops.iter().filter(|o| *o == "rawBufferLoad.i32").count(), 3, "{ops:?}");
-        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "{ops:?}");
-    }
-
-    /// The rule that an access names its element and nothing else, as the
-    /// translation reads it: off the program's own fields — the access's
-    /// byte offset, the offset it adds from a register, and its own scalar
-    /// base — and never off the offset value built for the emitted module.
-    ///
-    /// There a constant is named by its number in the module's table, and
-    /// that number is not the value it names: the test `Const(0)` for a zero
-    /// refused nearly every typed load of the title at its first start
-    /// (4,815 programs dropped, the frame left with eleven draws), while
-    /// these tests passed, since the constants of a program this small began
-    /// with the zero.
-    #[test]
-    fn an_access_names_its_element_by_its_own_fields() {
-        // The typed load the body makes, as the IR has it.
-        fn at_its_element(body: &[u32]) -> bool {
-            let mut words = vec![s_mov_b32(5, 0x80)];
-            words.extend_from_slice(&s_load_dwordx4(8, 4));
-            words.extend_from_slice(body);
-            words.push(S_ENDPGM);
-            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let p = ir::build(&code, false, 8).expect("ir::build");
-            let inst = p
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .find(|i| i.name() == "buffer_load_format_x")
-                .expect("the body's typed load");
-            super::super::lower::at_its_element(inst)
-        }
-        let load = |offen: bool, soffset: u8, byte_off: u16| {
-            mubuf_offset(0x00, 0, 5, 12, offen, soffset, byte_off)
-        };
-        assert!(at_its_element(&load(false, 128, 0)), "the element, with no offset at all");
-        assert!(!at_its_element(&load(false, 128, 4)), "a byte offset of its own");
-        assert!(!at_its_element(&load(true, 128, 0)), "an offset from a register");
-        assert!(!at_its_element(&load(false, 128 + 8, 0)), "a scalar base of its own");
-    }
-
-    /// A value the program makes before its typed load — a literal in a
-    /// register move, which takes the module's first constant — does not
-    /// change the load's lowering: the place is the element's, so the typed
-    /// view keeps it and no raw view is made.
-    #[test]
-    fn a_constant_made_before_the_load_does_not_hide_its_element() {
-        let mut body = vec![vop1(0x001, 6, 128 + 5)]; // v_mov_b32 v6, 5
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 480 * 4;
-        body.extend(descriptor);
-        body.extend(mubuf(0x00, 0, 5, 12, true, 0)); // format_x of the element
-        let (_, ops) = super::super::shader::recording(|| {
-            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
-                assert!(lowered.dword_views.is_empty(), "no raw view at the place");
-                assert!(lowered.offset_views.is_empty());
-                assert_eq!(
-                    lowered.typed_buffer_accesses.first(),
-                    Some(&("dx.op.bufferLoad.f32".to_owned(), [0x100a, 0x409], None))
-                );
-            })
-        });
-        assert_eq!(ops.iter().filter(|o| *o == "bufferLoad.f32").count(), 1, "{ops:?}");
-    }
-
-    /// The resource tracer's answer for `body` in [`build_two_view_cs`]'s program (the IR
-    /// alone: no device), and its structured form.
-    fn trace_two_views(body: &[u32]) -> Result<resource::Resources, crate::ShaderError> {        let mut words = vec![s_mov_b32(5, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.extend_from_slice(body);
-        words.push(S_ENDPGM);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = ir::build(&code, false, 8)?;
-        let st = structure::structure(&p)?;
-        let layout = [
-            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
-            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
-        ];
-        resource::track(&p, &layout, HwStage::Cs, Some(&st))
-    }
-
-    /// A table's place named by a root constant: the tracer takes the constant as the
-    /// address's computed term (`resource.rs` `constant_index`, `smem_address`) and names the
-    /// view the host must write (`root_indexed_views`), for the dword the code adds and for
-    /// that dword shifted by 5 (the console's dword index into a table). An offset that is a
-    /// root parameter's first dword but no constant (a table's own address) stays refused:
-    /// the host could name no place for it, and a place nothing wrote would be read as a
-    /// null descriptor.
-    #[test]
-    fn a_table_place_named_by_a_root_constant_is_traced_and_one_that_is_no_constant_is_refused() {
-        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
-            (2u32 << 30) | (op << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0)
-        };
-        let load = s_load_dwordx4_at(8, 4, 13);
-        // (the load's descriptor is used: a descriptor no access names is not traced)
-        let use_it = buffer_store_dword(0, 8, 0);
-        for (what, mov, shift) in [
-            ("the constant's dword", s_mov_b32(13, 0), 0),
-            ("the constant's dword shifted by 5 (s_lshl_b32)", sop2(0x1E, 13, 0, 128 + 5), 5),
-        ] {
-            let mut body = vec![mov];
-            body.extend_from_slice(&load);
-            body.extend_from_slice(&use_it);
-            let res = trace_two_views(&body).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(res.root_indexed_views.len(), 1, "{what}: one place named");
-            let v = res.root_indexed_views[0];
-            assert_eq!(
-                (v.table_slot, v.constant_slot, v.constant_dword, v.byte_offset, v.shift),
-                (1, 0, 0, 0, shift),
-                "{what}"
-            );
-        }
-        // A table's own address as the offset: no place to name, refused as before.
-        let mut body = vec![s_mov_b32(13, 4)];
-        body.extend_from_slice(&load);
-        body.extend_from_slice(&use_it);
-        match trace_two_views(&body) {
-            Err(crate::ShaderError::Unsupported { what, .. }) => assert_eq!(what, "an offset from a root parameter"),
-            other => panic!("a table address as an offset must be refused, got {other:?}"),
-        }
-    }
-
-    /// A place of a table is one eight-byte record: its slot, then its
-    /// metadata word (`draw::RECORD`). The program loads the table entry at
-    /// the byte offset root constant `s0` holds (the console's own way of
-    /// naming a place, `s_load_dwordx4 s[8:11], s[4:5], s0`) and stores
-    /// `format_xy` of (9, 8) at each lane's element through that place's
-    /// typed view. The host binds `s0` = 32, the table's second place, so the
-    /// address's offset is one only the program's run decides: the resource
-    /// tracer must take it as the computed term of a table address
-    /// (`resource.rs` [`smem_address`], `constant_index`) and the emitted
-    /// code must read the record where it lands.
-    ///
-    /// - the slot at `8 * 1` names the heap's second slot, so the store lands
-    ///   in the buffer's second half and the first is untouched;
-    /// - the word at `8 * 1 + 4` says the element has the channels it has, so
-    ///   a four-channel element keeps z and w as the seed left them, and a
-    ///   two-channel one is written whole (z and w zero).
-    ///
-    /// The two cases fail differently when the arithmetic is wrong: a slot
-    /// read at `4 * 1` (the old four-byte record) names the heap's first
-    /// slot, and a word read at `8 * 1` (the slot's own dword) says the
-    /// record has one channel, so both land in the first half or write z and
-    /// w zero there. A tracer that refused the root constant's offset fails
-    /// the build outright, as one that read the wrong place writes the wrong
-    /// half.
-    #[test]
-    fn a_table_place_selected_by_a_root_constant_is_one_eight_byte_record() {
-        use super::super::place::{Class, Place};
-        let mut body = vec![s_mov_b32(13, 0)]; // s13 = s0: the root constant
-        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 13)); // the place s0 names
-        body.extend_from_slice(&vop1_lit(0x01, 1, 9.0f32.to_bits()));
-        body.extend_from_slice(&vop1_lit(0x01, 2, 8.0f32.to_bits()));
-        body.extend_from_slice(&mubuf(0x05, 1, 0, 8, true, 0)); // format_xy
-        let shader = build_two_view_cs(&body);
-        let seed = [7.0f32.to_bits(); 4];
-        let word = |channels: u32| Place { element: 4 * channels, width: 4, channels, class: Class::Float }.encode();
-        let cases = [
-            // place 1's word says four channels: the seed's z and w stay.
-            ([[0, word(4)], [1, word(4)]], [9.0f32.to_bits(), 8.0f32.to_bits(), seed[2], seed[3]]),
-            // ...or two: the store writes the element whole.
-            ([[0, word(4)], [1, word(2)]], [9.0f32.to_bits(), 8.0f32.to_bits(), 0, 0]),
-        ];
-        let mut wrong = Vec::new();
-        let mut ran = Vec::new();
-        let mut skipped = Vec::new();
-        for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            let host = match checked_device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("{backend}: no device: {e}");
-                    skipped.push(format!("{backend}: no device: {e}"));
-                    continue;
-                }
-            };
-            clear_debug_messages(&host);
-            if let Err(e) = host.compute_pipeline(&shader) {
-                eprintln!("{backend}: no pipeline: {e}");
-                skipped.push(format!("{backend}: no pipeline: {e}"));
-                continue;
-            }
-            for (records, want) in cases {
-                // `s0` = 32: the table's second place, which the host binds.
-                let words = match run_two_views_with(&host, &shader, &records, Some(seed), true, 32) {
-                    Ok(words) => words,
-                    Err(e) => panic!("{backend}: {e}"),
-                };
-                // The first half (the heap's first slot: bytes 0..256) keeps
-                // the seed entire: nothing stored through it.
-                for (k, word) in words[..64].iter().enumerate() {
-                    if *word != seed[k % 4] {
-                        wrong.push(format!("{backend}: dword {k} of the first half is {word:#010x}, want {:#010x}", seed[k % 4]));
-                    }
-                }
-                // The second half: each of its 16 elements named xy.
-                for e in 0..16usize {
-                    for (c, want) in want.iter().enumerate() {
-                        let got = words[64 + 4 * e + c];
-                        if got != *want {
-                            wrong.push(format!("{backend}: element {e} dword {c} is {got:#010x}, want {want:#010x}"));
-                        }
-                    }
-                }
-            }
-            ran.push(backend);
-        }
-        eprintln!("ran: {ran:?}; skipped ({}): {}", skipped.len(), skipped.join("; "));
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    }
 
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
     /// against concurrent shader-lowering tests in this module.
@@ -2420,23 +2019,6 @@ mod gpu {
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
     /// 128 dwords after the run.
     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
-        run_two_views_with(host, shader, &[[0, 0], [1, 0]], None, false, 0)
-    }
-
-    /// [`run_two_views`] with the table's two records (`[slot, metadata word]` each, the
-    /// host's `draw::RECORD` of eight bytes), the buffer seeded with `seed` (four dwords per
-    /// element, 16 elements per half) before the dispatch, and both heap slots typed
-    /// `R32G32B32A32_FLOAT` views (raw `R32_TYPELESS` ones when `typed` is false).
-    /// `constant0`: the value of the root constants' first dword (`s0`), which a program
-    /// may hold the table's offset in.
-    fn run_two_views_with(
-        host: &Host,
-        shader: &HostShader,
-        records: &[[u32; 2]],
-        seed: Option<[u32; 4]>,
-        typed: bool,
-        constant0: u32,
-    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
@@ -2449,8 +2031,7 @@ mod gpu {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
-            let state = if seed.is_some() { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_COMMON };
-            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, state);
+            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -2474,14 +2055,13 @@ mod gpu {
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             for k in 0..2u64 {
                 let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: if typed { DXGI_FORMAT_R32G32B32A32_FLOAT } else { DXGI_FORMAT_R32_TYPELESS },
+                    Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_UAV {
-                            // (elements for a typed view: 16 of 16 bytes each half)
-                            FirstElement: if typed { 16 * k } else { 64 * k },
-                            NumElements: if typed { 16 } else { 64 },
-                            Flags: if typed { D3D12_BUFFER_UAV_FLAGS(0) } else { D3D12_BUFFER_UAV_FLAG_RAW },
+                            FirstElement: 64 * k,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                             ..Default::default()
                         },
                     },
@@ -2489,36 +2069,13 @@ mod gpu {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k as usize * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
-            // the table's list: a place's record is the view's slot then the
-            // place's metadata word (`draw::RECORD`), so the descriptor at
-            // table byte b reads the slot of place b / 32 at dword 2 * (b / 32)
+            // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            for (k, record) in records.iter().enumerate() {
-                for (j, word) in record.iter().enumerate() {
-                    p.cast::<u32>().add(2 * k + j).write(*word);
-                }
-            }
+            p.cast::<u32>().add(1).write(1);
             lists.Unmap(0, None);
-            let mut scratch: Vec<ID3D12Resource> = Vec::new();
-            if let Some(seed) = seed {
-                // The elements the store keeps are read from here: the run's
-                // own values, not the allocator's.
-                let from = buffer(device, 512, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-                let mut p = std::ptr::null_mut();
-                from.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                for k in 0..32u32 {
-                    for (j, word) in seed.iter().enumerate() {
-                        p.cast::<u32>().add((4 * k + j as u32) as usize).write(*word);
-                    }
-                }
-                from.Unmap(0, None);
-                list.CopyBufferRegion(&target, 0, &from, 0, 512);
-                list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                scratch.push(from);
-            }
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -2532,6 +2089,7 @@ mod gpu {
             views.sort_unstable();
             views.dedup();
             let zero_va = zeros.GetGPUVirtualAddress();
+            let mut scratch = Vec::new();
             for (k, &(slot, kind)) in views.iter().enumerate() {
                 let param = 1 + k as u32;
                 match kind {
@@ -2546,19 +2104,11 @@ mod gpu {
                 }
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
-            let target_va = target.GetGPUVirtualAddress();
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => constant0,
-                    (RootType::Table, 1) => 0,
+                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
-                    // (The view's title address, which only code that computes
-                    // with the descriptor's dwords reads: this program does
-                    // not, the translation filling the register for the ones
-                    // that do.)
-                    (RootType::Other(crate::emit::USER_VIEW_ADDRESS), _) => target_va as u32,
-                    (RootType::Other(code), _) if code == crate::emit::USER_VIEW_ADDRESS + 1 => (target_va >> 32) as u32,
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -3853,7 +3403,7 @@ mod gpu {
         );
     }
 
-    /// `v_mul_legacy_f32` gives +0 whenever a factor is ?0, whatever the sign of the
+    /// `v_mul_legacy_f32` gives +0 whenever a factor is ±0, whatever the sign of the
     /// other, with every `SHADEX_HOST_FLOAT` bit: a plain product would give -0 for a
     /// negative factor times +0, or a positive one times -0, which a later reciprocal,
     /// `sign` or `< 0` tells apart.
@@ -4018,8 +3568,6 @@ mod gpu {
                 root_indexed_views: res.root_indexed_views.clone(),
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
-                dword_views: l.dword_views,
-                dword_accesses: l.dword_accesses,                offset_views: l.offset_views,
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
@@ -4217,9 +3765,6 @@ mod gpu {
         //    - A raw SRV list word past the heap reads the null view (slot 15 a null SRV
         //      while `null_srv_at_limit` is set, else a null UAV)
         let null_srv_at_limit = std::cell::Cell::new(false);
-        // The list's records: each place's slot, then its metadata word
-        // (`draw::RECORD`; 0 here, no place of these tests is typed).
-        let records = |words: &[u32]| -> Vec<u32> { words.iter().flat_map(|&w| [w, 0]).collect() };
         let run_p3c1 = |host: &Host,
                         shader: &HostShader,
                         t252_words: &[u32],
@@ -4478,7 +4023,7 @@ mod gpu {
                 (12, 0x4444_000C),
             ] {
                 let word = ((shift >> 2) << 28) | 0;
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[word, 1]), &poison_t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} pure shift {shift}: {e}"));
                 assert_eq!(out[0], want, "{label}: pure-table shift={shift} mismatch");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on shift={shift}");
@@ -4487,7 +4032,7 @@ mod gpu {
             let (out, sentinel) = run_p3c1(
                 &host,
                 &pure_shader,
-                &records(&[super::super::BYTES_IN_HEAP | 1, 1]),
+                &[super::super::BYTES_IN_HEAP | 1, 1],
                 &poison_t253,
                 0,
                 0,
@@ -4497,7 +4042,7 @@ mod gpu {
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
             // Pure-table raw UAV packed shift = 8 (writes byte 8 -> out[2], leaves out[0] == 0).
-            let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[0, (2 << 28) | 1]), &poison_t253, 0, 0)
+            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (2 << 28) | 1], &poison_t253, 0, 0)
                 .unwrap_or_else(|e| panic!("{label} raw UAV shift=8: {e}"));
             assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
             assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8 (out[2])");
@@ -4509,7 +4054,7 @@ mod gpu {
             let (out, sentinel) = run_p3c1(
                 &host,
                 &pure_shader,
-                &records(&[0, super::super::CONSTANTS_IN_HEAP | 2]),
+                &[0, super::super::CONSTANTS_IN_HEAP | 2],
                 &poison_t253,
                 0,
                 0,
@@ -4526,7 +4071,7 @@ mod gpu {
             let (out_tbl, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &records(&[(1 << 28) | 0, 1]),
+                &[(1 << 28) | 0, 1],
                 &mixed_t253,
                 1,      // s0 != 0 -> Table arm (slot 0 with packed shift 4 stripped by 0xCFFF_FFFF -> t253[0] = 4)
                 3 * 32, // ResourceHeap slot 3
@@ -4537,7 +4082,7 @@ mod gpu {
             let (out_heap, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &records(&[(1 << 28) | 0, 1]),
+                &[(1 << 28) | 0, 1],
                 &mixed_t253,
                 0,      // s0 == 0 -> ResourceHeap arm (slot 3 -> t253[3] = 8)
                 3 * 32, // ResourceHeap slot 3
@@ -4548,7 +4093,7 @@ mod gpu {
             let (out_inheap, _) = run_p3c1(
                 &host,
                 &mixed_shader,
-                &records(&[super::super::BYTES_IN_HEAP | 1, 1]),
+                &[super::super::BYTES_IN_HEAP | 1, 1],
                 &mixed_t253,
                 1,      // s0 != 0 -> Table arm with BYTES_IN_HEAP | 1 -> slot 14 byte 16
                 3 * 32,
@@ -4562,7 +4107,7 @@ mod gpu {
             // `src_buf`, so a read of a live slot would not give 0.
             null_srv_at_limit.set(true);
             for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0] {
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &records(&[word, 1]), &poison_t253, 0, 0)
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} raw SRV word {word:#010x} past the heap: {e}"));
                 assert_eq!(out[0], 0, "{label}: raw SRV word {word:#010x} past the heap must read the null view");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on word {word:#010x}");
@@ -4951,9 +4496,6 @@ mod gpu {
             root_indexed_views: pres.root_indexed_views,
             half_views: pl.half_views,
             half_accesses: pl.half_accesses,
-            dword_views: pl.dword_views,
-            dword_accesses: pl.dword_accesses,
-            offset_views: pl.offset_views,
             lds_meetings: pl.lds_meetings,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
@@ -5218,10 +4760,10 @@ mod gpu {
     }
 
     /// Stage 3.3: the wave reductions the console's compiler emits for a
-    /// 64-lane sum, run as two host waves of 32 ? the DPP tree over each
+    /// 64-lane sum, run as two host waves of 32 — the DPP tree over each
     /// row of 16 (`row_xmask` 1, 2, 4, 8), `v_permlanex16` to join the two
     /// rows of a half, and `v_readlane` of lanes 0 and 32 added in the
-    /// scalar to join the halves ? with the lanes outside EXEC held at the
+    /// scalar to join the halves — with the lanes outside EXEC held at the
     /// identity by `v_cndmask`.
     ///
     /// `guard` decides which lanes run: the lanes from `s0` up, the lanes
@@ -5236,8 +4778,8 @@ mod gpu {
     ///
     /// The guard compares the lane's raw index (`v1`), and the section
     /// reduces the lane's number in its own kind (`v6`). Handing the raw
-    /// integer index to `v_add_f32` adds the bit patterns of 1..64 ?
-    /// subnormals ? and every sum of them is 0, which reads exactly like a
+    /// integer index to `v_add_f32` adds the bit patterns of 1..64 —
+    /// subnormals — and every sum of them is 0, which reads exactly like a
     /// reducers that loses its lanes; that is what this reproduction did
     /// before the two registers were told apart.
     #[test]
@@ -5575,98 +5117,6 @@ mod gpu {
         assert_eq!(run_lds(&body(2, 4), &cases), [10, 0], "what the add returned");
     }
 
-    /// VOPC `v_cmp_eq_u32 vcc, v<lhs>, k` (`k` an inline constant 0..64).
-    const fn v_cmp_eq_vcc(lhs: u8, k: u32) -> u32 {
-        0x7C00_0000 | 0xC2 << 17 | (lhs as u32) << 9 | (128 + k)
-    }
-
-    /// A wave's prefix of ones (`ds_add_rtn_u32` of 1 by every lane) names
-    /// each lane once: what each lane is returned is its own place among the
-    /// lanes that added ([`DS_ADD_RTN_U32`]'s value before the add), so the
-    /// places are 0..63 in some order, and their sum is 2016. The dword then
-    /// holds the 64 ones and the places; returned places with a repeat (or
-    /// all of them 0) would leave another total.
-    #[test]
-    fn a_wave_prefix_of_ones_names_each_lane_once() {
-        let mut body = Vec::new();
-        body.push(vop1(0x001, 7, 128)); // v7 = 0
-        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
-        body.push(S_BARRIER);
-        body.push(vop1(0x001, 6, 129)); // v6 = 1
-        body.extend_from_slice(&ds(DS_ADD_RTN_U32, 3, 6, 1, 0, 0)); // v3 = the place, [v1] += 1
-        body.extend_from_slice(&ds(0x000, 0, 3, 1, 0, 0)); // [v1] += the place
-        body.push(S_BARRIER);
-        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0)); // v0 = [v1]
-        assert_eq!(run_lds(&body, &[[0, 0, 0, 0]]), [64 + 2016]);
-    }
-
-    /// A loop remaking EXEC from a fresh compare each iteration (the lanes
-    /// whose `i`-th bit of their number is clear), each kept lane counting
-    /// once, is **refused** by the translation, explicitly: the ballot of a
-    /// mask whose lanes are made again at a loop's back edge is not computed
-    /// (`"a lane mask whose lanes depend on its own value"`), and a draw
-    /// that needs that program is dropped rather than shown a mask that is
-    /// not the console's. Held here so that the limit is a known one: the
-    /// day the ballot is computed for it, this test says so (and the
-    /// program's count of `4 * 32 + 64` is what the hardware should then
-    /// read).
-    #[test]
-    fn a_loop_remaking_its_exec_each_iteration_is_refused_not_mistranslated() {
-        let mut body = Vec::new();
-        body.extend_from_slice(&lane_in(2)); // v2 = the lane
-        body.push(vop1(0x001, 7, 128)); // v7 = 0
-        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
-        body.push(S_BARRIER);
-        body.push(vop1(0x001, 6, 129)); // v6 = 1 (outside every mask below)
-        body.push(s_mov_b32(12, 128)); // s12 = i = 0
-        let head = body.len();
-        body.push(vop2(V_LSHRREV_B32, 5, 2, 12)); // v5 = the lane >> i
-        body.push(vop2(V_AND_B32, 5, 5, 129)); // v5 &= 1
-        body.push(v_cmp_eq_vcc(5, 0)); // vcc = (v5 == 0)
-        body.push(s_and_saveexec_vcc(20)); // EXEC &= vcc
-        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0)); // the kept lanes add 1
-        body.push(s_or_exec(20)); // EXEC |= s20
-        body.push(0x8000_0000 | 0x002 << 23 | 12 << 16 | 12 << 8 | 129); // s12 += 1
-        body.push(0xBF00_0000 | 0x004 << 16 | 12 << 8 | 132); // scc = s12 < 4
-        let at = body.len();
-        body.push(0xBF85_0000 | u32::from((head as i16).wrapping_sub(at as i16 + 1) as u16)); // s_cbranch_scc1 head
-        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0)); // every lane, EXEC restored
-        body.push(S_BARRIER);
-        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0)); // v0 = [v1]
-        let refused = build_cs_lds_tried(&body, 1, 64, true).expect_err("the loop's mask must be refused");
-        assert!(
-            refused.contains("a lane mask"),
-            "the refusal must name the lane mask it will not compute: {refused}"
-        );
-    }
-
-    /// A lane mask made from a value that lanes return from group memory
-    /// (`v_cmp_eq_u32` of `ds_add_rtn`'s own value) is refused the same way
-    /// and for the same reason: the ballot of the mask needs the lanes the
-    /// mask itself decides, which the analysis will not assert. It is a
-    /// documented pending case, not an access that goes unchecked.
-    #[test]
-    fn a_mask_taken_from_what_the_lanes_returned_is_refused_not_mistranslated() {
-        let mut body = Vec::new();
-        body.push(vop1(0x001, 7, 128)); // v7 = 0
-        body.extend_from_slice(&ds(DS_WRITE_B32, 0, 7, 1, 0, 0)); // [v1] = 0
-        body.push(S_BARRIER);
-        body.push(vop1(0x001, 6, 129)); // v6 = 1
-        body.extend_from_slice(&ds(DS_ADD_RTN_U32, 3, 6, 1, 0, 0)); // v3 = the place
-        body.push(v_cmp_eq_vcc(3, 63)); // vcc = (the place == 63)
-        body.push(s_and_saveexec_vcc(20)); // EXEC &= vcc
-        body.extend_from_slice(&v_mov_lit(6, 100));
-        body.extend_from_slice(&ds(0x000, 0, 6, 1, 0, 0));
-        body.push(s_or_exec(20));
-        body.push(S_BARRIER);
-        body.extend_from_slice(&ds(DS_READ_B32, 0, 0, 1, 0, 0));
-        let refused = build_cs_lds_tried(&body, 1, 64, true).expect_err("the returned value's mask must be refused");
-        assert!(
-            refused.contains("a lane mask"),
-            "the refusal must name the lane mask it will not compute: {refused}"
-        );
-    }
-
     /// VOP2 `op vdst, vsrc1, src0`: `src0` 9 bits (SGPRs 0..127, the
     /// integers 0..64 as 128.., -1..-16 as 193.., a literal as 255, the VGPRs
     /// as 256..) and `vsrc1` a VGPR, as [`ds`]'s translation reads them.
@@ -5718,7 +5168,7 @@ mod gpu {
 
     /// Every lane of the group writes the same byte of one LDS dword: 0xF0
     /// from the lanes whose number is even and 0x0F from the odd ones, so the
-    /// byte ends one of the two and never their union (0xFF) ? the console's
+    /// byte ends one of the two and never their union (0xFF) — the console's
     /// byte enables leave one lane's value. Clearing the bits (`atomicAnd`)
     /// and then setting them (`atomicOr`) could interleave two lanes and
     /// leave the union; a compare-exchange loop
@@ -5789,7 +5239,7 @@ mod gpu {
     /// Lanes writing different bytes of one dword keep the bytes they did
     /// not write (the compare-exchange loop's kept bits): the even lanes
     /// write 0x11 to byte 0 and the odd ones 0x22 to byte 1 of a dword that
-    /// starts 0x1234_5600, so it ends 0x1234_2211 ? under 32 lanes (and 64,
+    /// starts 0x1234_5600, so it ends 0x1234_2211 — under 32 lanes (and 64,
     /// split) writing at once.
     #[test]
     fn lds_byte_writes_of_different_bytes_of_a_dword_all_land() {
@@ -5889,8 +5339,8 @@ mod gpu {
         assert_eq!(run_lds_with(&program(4), 64, 64, false, false, &cases), [0], "past the end");
     }
 
-    /// Many lanes writing dwords past the declaration at once ? each its own,
-    /// from a console wave of 64 split into two host waves of 32 ? drop, and
+    /// Many lanes writing dwords past the declaration at once — each its own,
+    /// from a console wave of 64 split into two host waves of 32 — drop, and
     /// the dword the program writes in bounds beside them lands: the writes
     /// are aimed at the one dword ShadeX keeps past the program's LDS
     /// ([`lower::lds_sink_dwords`]), which no lane's value may reach.
@@ -6000,7 +5450,7 @@ mod gpu {
     /// ([`lower::MAX_MESH_LDS_DWORDS`]): the host's 32 KiB is not the limit,
     /// but it fills 28 of it, so a write past the declaration keeps its
     /// bounds guard and no dword is reserved for a write sink
-    /// ([`lower::lds_sink_dwords`]) ? a translation that asked for one would
+    /// ([`lower::lds_sink_dwords`]) — a translation that asked for one would
     /// be past the host's. One dword more does not fit the host, and is
     /// refused.
     #[test]
