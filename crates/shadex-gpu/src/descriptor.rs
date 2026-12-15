@@ -1303,6 +1303,11 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// Spin iterations in [`read_record`] before yielding to another runnable
+/// thread (matching the upstream descriptor spin-yield): keeps fast
+/// cache-miss retries without burning SMT sibling cores when writers contend.
+const READ_RECORD_YIELD: u32 = 64;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1314,6 +1319,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
+    let mut spins = 0u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1338,7 +1344,11 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
+            if spins == READ_RECORD_YIELD {
+                std::thread::yield_now();
+            }
             spin_loop();
+            spins += 1;
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
